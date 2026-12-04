@@ -19,3 +19,5 @@ sandbox=1
 # 1 se o painel fica atrás de um proxy reverso seu (Caddy, Tailscale Serve) que manda X-Forwarded-*: o cookie ganha Secure
 # e o IP do cliente (rate limit, log de auditoria) vem do X-Forwarded-For, só aceito de 127.0.0.1. Ver docs/HTTPS.md.
 #behind_proxy=0
+# Deploy sem downtime: quanto tempo (s) esperar a versão nova responder HTTP antes de trocar o tráfego para ela
+#health_timeout=60

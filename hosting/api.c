@@ -67,8 +67,8 @@ static void overview(int c, const char *me) {
         JS("commit", a->commit); JS("msg", a->msg); JS("last", a->last); JS("state", app_state(a)); JS("secret", a->secret); JS("upname", a->upname);
         int on; long long vis; stats_brief(a->id, &on, &vis);
         sb_f(&b, ",\"online\":%d,\"vis\":%lld,\"iport\":%d", on, vis, a->iport);
-        sb_f(&b, ",\"port\":%d,\"cport\":%d,\"mem\":%d,\"expose\":%d,\"zip\":%d,\"autodeploy\":%d,\"has_token\":%d,\"deployed\":%lld,\"started\":%lld,\"restarts\":%d}",
-             a->port, a->cport, a->mem, a->expose, !a->repo[0], a->autodeploy, a->token[0] != 0, (long long)a->deployed, a->pid > 0 ? (long long)a->started : 0, a->restarts);
+        sb_f(&b, ",\"port\":%d,\"cport\":%d,\"mem\":%d,\"expose\":%d,\"zip\":%d,\"autodeploy\":%d,\"has_token\":%d,\"deployed\":%lld,\"started\":%lld,\"restarts\":%d,\"hold\":%d,\"rel\":%lld}",
+             a->port, a->cport, a->mem, a->expose, !a->repo[0], a->autodeploy, a->token[0] != 0, (long long)a->deployed, a->pid > 0 ? (long long)a->started : 0, a->restarts, a->hold, a->rel);
     }
     sb_add(&b, "],\"dbs\":[", 9); first = 1;
     for (int i = 0; i < MAXDB; i++) {
@@ -223,7 +223,10 @@ static void api_app_save(int c, const Req *rq, const char *me) {
     } else { // preserva o estado de execução e o que o formulário não edita
         n.port = want_port ? want_port : a->port; n.iport = a->iport; snprintf(n.upname, sizeof n.upname, "%s", a->upname); n.want = a->want; n.pid = a->pid; n.pgid = a->pgid; n.pg_kill = a->pg_kill; n.started = a->started; n.nextstart = a->nextstart; n.term_at = a->term_at;
         n.fails = a->fails; n.restarts = a->restarts; n.deploying = a->deploying; n.stop_req = a->stop_req; n.respawn = a->respawn;
-        n.deployed = a->deployed; n.used = 1;
+        n.deployed = a->deployed; n.used = 1; n.dstart = a->dstart; n.rel = a->rel; n.hold = a->hold;
+        n.cand = a->cand; n.ndied = a->ndied; n.niport = a->niport; n.oiport = a->oiport; n.npid = a->npid; n.opid = a->opid; // troca em andamento
+        n.nrel = a->nrel; n.orel = a->orel; n.nstarted = a->nstarted; n.o_term = a->o_term; n.o_kill = a->o_kill;
+        snprintf(n.nrt, sizeof n.nrt, "%s", a->nrt); snprintf(n.nstart, sizeof n.nstart, "%s", a->nstart);
         snprintf(n.id, sizeof n.id, "%s", a->id); snprintf(n.secret, sizeof n.secret, "%s", a->secret); snprintf(n.commit, sizeof n.commit, "%s", a->commit);
         snprintf(n.msg, sizeof n.msg, "%s", a->msg); snprintf(n.rt, sizeof n.rt, "%s", a->rt); snprintf(n.last, sizeof n.last, "%s", a->last);
     }
@@ -236,7 +239,7 @@ static void api_app_save(int c, const Req *rq, const char *me) {
     if (strcmp(oldhost, n.host) || oldport != a->port) tunnel_dirty = 1;
     if (!created && a->pid > 0 && (oldport != a->port || oldexp != a->expose)) { kill(-a->pid, SIGTERM); a->term_at = time(NULL); a->respawn = 1; a->nextstart = 0; } // porta ou exposição mudou: religa já
     int do_deploy = act[0] == '1';
-    if (do_deploy && deploy_start(a->id, "manual")) do_deploy = 0;
+    if (do_deploy && deploy_start(a->id, "manual", 0)) do_deploy = 0;
     char host[128]; snprintf(host, sizeof host, "%s", a->host);
     pthread_mutex_unlock(&gmx);
 
@@ -269,7 +272,15 @@ static void api_app_action(int c, const Req *rq, const char *me, const char *act
     if (!a) { pthread_mutex_unlock(&gmx); jerr(c, 404, "aplicação não encontrada"); return; }
     if (!strcmp(act, "deploy")) {
         if (!tools.git) { pthread_mutex_unlock(&gmx); jerr(c, 503, "git não está instalado no servidor"); return; }
-        if (deploy_start(a->id, "manual")) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Já existe um deploy em andamento."); return; }
+        if (deploy_start(a->id, "manual", 0)) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Já existe um deploy em andamento."); return; }
+    } else if (!strcmp(act, "rollback")) { // volta para uma versão guardada, sem build (a troca é igual à de um deploy: sem downtime)
+        char rb[24]; fget(rq->query, "rel", rb, sizeof rb);
+        long long rel = strspn(rb, "0123456789") == strlen(rb) ? atoll(rb) : 0; RelMeta m;
+        if (rel <= 0 || rel_meta_read(a->id, rel, &m)) { pthread_mutex_unlock(&gmx); jerr(c, 404, "Essa versão não está mais guardada (só as últimas 3 de cada aplicação ficam)."); return; }
+        if (rel == a->rel) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Essa já é a versão no ar."); return; }
+        if (rel == a->orel && a->opid > 0) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Essa versão ainda está saindo do ar; tente de novo em alguns segundos."); return; }
+        if (deploy_start(a->id, "rollback", rel)) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Já existe um deploy em andamento."); return; }
+        snprintf(cp.msg, sizeof cp.msg, "%.7s %s", m.commit, m.msg);
     } else if (!strcmp(act, "start")) {
         if (!a->commit[0]) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Faça o primeiro deploy antes de iniciar."); return; }
         a->want = 1; a->respawn = 0; a->nextstart = 0; a->fails = 0; app_save(a);
@@ -281,7 +292,7 @@ static void api_app_action(int c, const Req *rq, const char *me, const char *act
         app_save(a);
     }
     pthread_mutex_unlock(&gmx);
-    au_note("%s [%s]", cp.name, cp.id);
+    if (!strcmp(act, "rollback")) au_note("%s [%s] para %s", cp.name, cp.id, cp.msg); else au_note("%s [%s]", cp.name, cp.id);
     jok(c);
 }
 
@@ -291,13 +302,22 @@ static void api_app_delete(int c, const Req *rq, const char *me) {
     App *a = app_find(cp.id);
     if (!a) { pthread_mutex_unlock(&gmx); jerr(c, 404, "aplicação não encontrada"); return; }
     if (a->deploying) { pthread_mutex_unlock(&gmx); jerr(c, 409, "Espere o deploy terminar."); return; }
-    if (a->pid > 0) { kill(-a->pid, SIGKILL); waitpid(a->pid, NULL, 0); }
+    pid_t gone[3] = {a->pid, a->opid, a->npid}; // a no ar, a que saía de uma troca recente e uma nova que não chegou a entrar
+    for (int i = 0; i < 3; i++) if (gone[i] > 0) { kill(-gone[i], SIGKILL); waitpid(gone[i], NULL, 0); }
+    a->pid = a->opid = a->npid = 0;
     a->used = 0; tunnel_dirty = 1;
     pthread_mutex_unlock(&gmx);
-    if (tools.podman) { // limpa container, imagem e volume
-        char n[64], v[64], im[64]; snprintf(n, sizeof n, "hs-%s", cp.id); snprintf(v, sizeof v, "hs-%s-data", cp.id); snprintf(im, sizeof im, "localhost/hs-%s:latest", cp.id);
-        char *a1[] = {"podman", "rm", "-f", n, NULL}, *a2[] = {"podman", "rmi", "-f", im, NULL}, *a3[] = {"podman", "volume", "rm", "-f", v, NULL};
-        quiet(a1, 30); quiet(a2, 30); quiet(a3, 30);
+    if (tools.podman) { // limpa containers e imagens (de cada versão guardada e o nome antigo, sem versão) e o volume
+        long long rels[64]; int nr = rel_list(cp.id, rels, 63); rels[nr++] = 0;
+        if (cp.rel && cp.rel != rels[0]) rels[nr++] = cp.rel;
+        for (int i = 0; i < nr; i++) {
+            char n[64], im[96]; rel_ctr(n, sizeof n, cp.id, rels[i]); rel_image(im, sizeof im, cp.id, rels[i]);
+            char *a1[] = {"podman", "rm", "-f", n, NULL}, *a2[] = {"podman", "rmi", "-f", im, NULL};
+            quiet(a1, 30); quiet(a2, 30);
+        }
+        char v[64]; snprintf(v, sizeof v, "hs-%s-data", cp.id);
+        char *a3[] = {"podman", "volume", "rm", "-f", v, NULL};
+        quiet(a3, 30);
     }
     char d[PATH_MAX]; app_dir(d, sizeof d, cp.id); rm_rf(d);
     au_note("%s [%s]", cp.name, cp.id);
@@ -324,7 +344,7 @@ static void api_upload(int c, const Req *rq, const char *me) {
     const char *base = strrchr(name, '/'); base = base ? base + 1 : name;
     pthread_mutex_lock(&gmx);
     if ((a = app_find(id))) { snprintf(a->upname, sizeof a->upname, "%s", base[0] ? base : "arquivo"); clean1(a->upname); app_save(a); }
-    int rc = deploy_start(id, "upload");
+    int rc = deploy_start(id, "upload", 0);
     pthread_mutex_unlock(&gmx);
     au_note("[%s] %s (%lld bytes)", id, base[0] ? base : "arquivo", rq->clen);
     if (rc) { jerr(c, 409, "Arquivo recebido, mas já havia um deploy em andamento. Clique em Deploy."); return; }
@@ -350,23 +370,96 @@ static void api_log(int c, const Req *rq, const char *me) {
     tail_reply(c, p, 40000);
 }
 
+/* ---------- logs ao vivo (SSE): GET /api/app/stream?id=&which=run|deploy ----------
+   text/event-stream: primeiro "event: reset" com o final atual do arquivo, depois cada pedaço novo como mensagem comum. O arquivo é
+   relido a cada 0,4 s; se encolheu (um deploy novo trunca o deploy.log) ou foi trocado (o run.log girou), manda reset de novo.
+   Uma conexão dura até 30 min (o navegador reconecta sozinho); no máximo SSE_MAX abertas, porque cada uma ocupa uma thread. */
+#define SSE_MAX 24
+#define SSE_TAIL 16384
+static int nsse;
+static int sse_send(int c, const char *ev, const char *p, size_t n) {
+    sb b = {0};
+    if (ev) sb_f(&b, "event: %s\n", ev);
+    // cada linha vira "data: ..." e o navegador junta as linhas com \n (o \n do fim também volta); \r é fim de linha no SSE: sai
+    for (const char *s = p, *e = p + n;;) {
+        const char *nl = memchr(s, '\n', e - s), *le = nl ? nl : e;
+        LIT(&b, "data: ");
+        for (const char *q = s; q < le;) { const char *r = memchr(q, '\r', le - q); if (!r) r = le; sb_add(&b, q, r - q); q = r < le ? r + 1 : le; }
+        LIT(&b, "\n");
+        if (!nl) break;
+        s = nl + 1;
+    }
+    LIT(&b, "\n");
+    int r = send_all(c, b.p, b.n);
+    free(b.p);
+    return r;
+}
+static size_t utf8_cut(const char *p, size_t n) { // até onde dá para mandar sem cortar um caractere UTF-8 no meio
+    size_t i = n, back = 0;
+    while (i > 0 && back < 3 && ((unsigned char)p[i - 1] & 0xC0) == 0x80) { i--; back++; }
+    if (!i) return n;
+    unsigned char lead = p[i - 1];
+    size_t need = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+    return need > 1 && back + 1 < need ? i - 1 : n;
+}
+static void api_stream(int c, const Req *rq, const char *me) {
+    App cp; if (!app_get(c, rq, me, &cp)) return;
+    char which[12], p[PATH_MAX]; fget(rq->query, "which", which, sizeof which);
+    dpath(p, sizeof p, "apps/%s/%s", cp.id, !strcmp(which, "run") ? "run.log" : "deploy.log");
+    if (__atomic_add_fetch(&nsse, 1, __ATOMIC_RELAXED) > SSE_MAX) { __atomic_fetch_sub(&nsse, 1, __ATOMIC_RELAXED); jerr(c, 503, "Muitos logs ao vivo abertos ao mesmo tempo; feche alguma aba."); return; }
+    static const char hd[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\n"
+                             "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\nretry: 3000\n\n";
+    char *buf = malloc(65536);
+    au_code = 200;
+    off_t off = 0; ino_t ino = 0; size_t carry = 0; int started = 0, skipline = 0;
+    time_t ping = time(NULL) + 15, end = time(NULL) + 1800;
+    if (!buf || send_all(c, hd, sizeof hd - 1)) goto done;
+    while (!quit && time(NULL) < end) {
+        struct stat st; int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0 && fstat(fd, &st)) { close(fd); fd = -1; }
+        off_t size = fd >= 0 ? st.st_size : 0; ino_t in = fd >= 0 ? st.st_ino : 0;
+        int first = !started || in != ino || size < off; // primeira vez, arquivo trocado ou truncado: recomeça do final
+        if (first) { off = size > SSE_TAIL ? size - SSE_TAIL : 0; ino = in; carry = 0; skipline = off > 0; }
+        while (fd >= 0 && off < size) {
+            ssize_t n = pread(fd, buf + carry, 65536 - carry, off);
+            if (n <= 0) break;
+            off += n;
+            size_t tot = carry + n, from = 0;
+            if (skipline) { char *nl = memchr(buf, '\n', tot); if (!nl) { carry = 0; continue; } from = nl - buf + 1; skipline = 0; } // começou no meio de uma linha
+            size_t cut = from + utf8_cut(buf + from, tot - from);
+            if (cut > from || first) { if (sse_send(c, first ? "reset" : NULL, buf + from, cut - from)) { close(fd); goto done; } first = 0; }
+            carry = tot - cut; memmove(buf, buf + cut, carry);
+        }
+        if (fd >= 0) close(fd);
+        if (first && sse_send(c, "reset", "", 0)) goto done; // arquivo vazio ou inexistente: a tela também esvazia
+        started = 1;
+        if (time(NULL) >= ping) { if (send_all(c, ": ping\n\n", 8)) goto done; ping = time(NULL) + 15; } // proxies não derrubam conexão parada
+        struct pollfd pf = {c, POLLIN | POLLRDHUP, 0};
+        if (poll(&pf, 1, 400) > 0) { char t[256]; ssize_t r = recv(c, t, sizeof t, MSG_DONTWAIT); if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) || (pf.revents & (POLLRDHUP | POLLHUP | POLLERR))) goto done; }
+    }
+done:
+    free(buf);
+    __atomic_fetch_sub(&nsse, 1, __ATOMIC_RELAXED);
+}
+
 /* ---------- histórico de deploys (todas as aplicações do usuário, mais recentes primeiro) ---------- */
-typedef struct { long long ts; long secs; char app[32], sha[8], trig[12], res[8], msg[160]; } Dep;
+typedef struct { long long ts, rel; long secs; char app[32], sha[8], trig[12], res[8], msg[160]; } Dep; // rel: versão guardada daquele deploy
 static int cmp_dep(const void *a, const void *b) { long long x = ((const Dep *)a)->ts, y = ((const Dep *)b)->ts; return x < y ? 1 : x > y ? -1 : 0; }
 // GET /api/deploys?app=<id|vazio>&limit=N  ->  {"building":[...],"deploys":[...]}
 static void api_deploys(int c, const Req *rq, const char *me) {
     char want[32], lim[8]; fget(rq->query, "app", want, sizeof want); fget(rq->query, "limit", lim, sizeof lim);
     int limit = atoi(lim); if (limit < 1 || limit > 300) limit = 100;
     static const int PER_APP = 150;
-    struct { char id[32], name[64]; time_t since; int building; } vis[MAXAPP]; int nv = 0;
+    struct { char id[32], name[64]; time_t since; int building, nrel; long long cur, rels[16]; } vis[MAXAPP]; int nv = 0;
     pthread_mutex_lock(&gmx);
     for (int i = 0; i < MAXAPP; i++) {
         App *a = &apps[i];
         if (!a->used || !can(me, a->owner) || (want[0] && strcmp(want, a->id))) continue;
-        snprintf(vis[nv].id, 32, "%s", a->id); snprintf(vis[nv].name, 64, "%s", a->name); vis[nv].building = a->deploying; vis[nv].since = a->dstart; nv++;
+        snprintf(vis[nv].id, 32, "%s", a->id); snprintf(vis[nv].name, 64, "%s", a->name); vis[nv].building = a->deploying; vis[nv].since = a->dstart; vis[nv].cur = a->rel; nv++;
     }
     pthread_mutex_unlock(&gmx);
-    Dep *all = malloc(sizeof(Dep) * PER_APP * (nv ? nv : 1)); size_t na = 0;
+    for (int i = 0; i < nv; i++) vis[i].nrel = rel_list(vis[i].id, vis[i].rels, 16); // versões guardadas: dá para voltar a elas
+    Dep *all = malloc(sizeof(Dep) * PER_APP * (size_t)(nv > 0 && nv <= MAXAPP ? nv : 1)); size_t na = 0;
     for (int i = 0; i < nv; i++) {
         char p[PATH_MAX]; dpath(p, sizeof p, "apps/%s/history.tsv", vis[i].id);
         FILE *f = fopen(p, "r"); if (!f) continue;
@@ -374,12 +467,13 @@ static void api_deploys(int c, const Req *rq, const char *me) {
         char l[600]; Dep ring[150]; int rn = 0;
         if (sz > 65536 && !fgets(l, sizeof l, f)) { fclose(f); continue; } // primeira linha pode estar cortada: descarta
         while (fgets(l, sizeof l, f)) {
-            char *fld[6]; int k = 0; l[strcspn(l, "\r\n")] = 0;
-            for (char *t = l; k < 6; ) { fld[k++] = t; char *tb = strchr(t, '\t'); if (!tb) break; *tb = 0; t = tb + 1; }
+            char *fld[7]; int k = 0; l[strcspn(l, "\r\n")] = 0;
+            for (char *t = l; k < 7; ) { fld[k++] = t; char *tb = strchr(t, '\t'); if (!tb) break; *tb = 0; t = tb + 1; }
             if (k < 6) continue;
             Dep *d = &ring[rn++ % PER_APP];
             d->ts = atoll(fld[0]); snprintf(d->sha, sizeof d->sha, "%s", fld[1]); snprintf(d->trig, sizeof d->trig, "%s", fld[2]); snprintf(d->res, sizeof d->res, "%s", fld[3]);
             snprintf(d->msg, sizeof d->msg, "%s", fld[4]); d->secs = atol(fld[5]); snprintf(d->app, sizeof d->app, "%s", vis[i].id);
+            d->rel = k > 6 ? atoll(fld[6]) : 0; // histórico de antes das versões: 6 colunas
         }
         fclose(f);
         for (int k = 0; k < rn && k < PER_APP; k++) all[na++] = ring[k];
@@ -392,13 +486,16 @@ static void api_deploys(int c, const Req *rq, const char *me) {
     }
     SBS(&b, "],\"deploys\":[");
     for (size_t i = 0; i < na && i < (size_t)limit; i++) {
-        Dep *d = &all[i]; const char *nm = d->app; char lp[PATH_MAX];
-        for (int k = 0; k < nv; k++) if (!strcmp(vis[k].id, d->app)) nm = vis[k].name;
+        Dep *d = &all[i]; const char *nm = d->app; char lp[PATH_MAX]; int kept = 0, cur = 0;
+        for (int k = 0; k < nv; k++) if (!strcmp(vis[k].id, d->app)) {
+            nm = vis[k].name; cur = d->rel && d->rel == vis[k].cur;
+            for (int r = 0; r < vis[k].nrel && d->rel; r++) if (vis[k].rels[r] == d->rel) kept = 1;
+        }
         dpath(lp, sizeof lp, "apps/%s/deploys/%lld.log", d->app, d->ts);
         sb_add(&b, i ? ",{\"app\":" : "{\"app\":", i ? 8 : 7); sb_str(&b, d->app);
         sb_add(&b, ",\"name\":", 8); sb_str(&b, nm); sb_add(&b, ",\"sha\":", 7); sb_str(&b, d->sha); sb_add(&b, ",\"trig\":", 8); sb_str(&b, d->trig);
         sb_add(&b, ",\"res\":", 7); sb_str(&b, d->res); sb_add(&b, ",\"msg\":", 7); sb_str(&b, d->msg);
-        sb_f(&b, ",\"ts\":%lld,\"secs\":%ld,\"log\":%d}", d->ts, d->secs, !access(lp, R_OK));
+        sb_f(&b, ",\"ts\":%lld,\"secs\":%ld,\"log\":%d,\"rel\":%lld,\"current\":%d}", d->ts, d->secs, !access(lp, R_OK), kept && !strcmp(d->res, "ok") ? d->rel : 0, cur);
     }
     sb_add(&b, "]}", 2);
     free(all);
@@ -514,14 +611,15 @@ static void api_hook(int c, const Req *rq) {
     snprintf(sig, sizeof sig, "sha256=%s", want);
     int good = ct_eq(sig, rq->sig);
     snprintf(br, sizeof br, "refs/heads/%s", a->branch);
-    int ad = a->autodeploy;
+    int ad = a->autodeploy, hold = a->hold;
     pthread_mutex_unlock(&gmx);
     if (!good) { free(body); jerr(c, 401, "assinatura inválida"); return; }
     if (!strcmp(rq->event, "ping")) { free(body); reply(c, 200, "text/plain", "pong", 4, NULL); return; }
     jfind(body, "ref", ref, sizeof ref);
     free(body);
     if (strcmp(rq->event, "push") || strcmp(ref, br) || !ad) { reply(c, 200, "text/plain", "ignorado", 8, NULL); return; }
-    pthread_mutex_lock(&gmx); int rc = deploy_start(id, "webhook"); pthread_mutex_unlock(&gmx);
+    if (hold) { reply(c, 200, "text/plain", "ignorado: rollback ativo (faça um deploy manual para voltar ao automático)", 76, NULL); return; }
+    pthread_mutex_lock(&gmx); int rc = deploy_start(id, "webhook", 0); pthread_mutex_unlock(&gmx);
     if (!rc) audit("github", rq->ip, "deploy", "[%s] push em %s (webhook)", id, ref + 11);
     reply(c, 200, "text/plain", rc ? "ocupado" : "deploy iniciado", rc ? 7 : 15, NULL);
 }
@@ -546,6 +644,7 @@ void route(int c, Req *rq) {
     if (!strcmp(p, "/api/overview")) { overview(c, me); return; }
     if (!strcmp(p, "/api/stats")) { api_stats(c, rq, me); return; }
     if (!strcmp(p, "/api/app/log")) { api_log(c, rq, me); return; }
+    if (!strcmp(p, "/api/app/stream")) { api_stream(c, rq, me); return; }
     if (!strcmp(p, "/api/deploys")) { api_deploys(c, rq, me); return; }
     if (!strcmp(p, "/api/deploy/log")) { api_deploy_log(c, rq, me); return; }
     if (!strcmp(p, "/api/db/view")) { api_db_view(c, rq, me); return; }
@@ -555,7 +654,7 @@ void route(int c, Req *rq) {
     // ações que mudam algo: o handler responde e, se deu certo (2xx), fica registrado no log de auditoria
     static const struct { const char *path, *act; } MUT[] = {
         {"/api/app/save", "app-salvo"}, {"/api/app/upload", "app-arquivo"}, {"/api/app/delete", "app-apagado"}, {"/api/app/webhook", "webhook-criado"},
-        {"/api/app/deploy", "deploy"}, {"/api/app/start", "app-iniciado"}, {"/api/app/stop", "app-parado"}, {"/api/app/restart", "app-reiniciado"},
+        {"/api/app/deploy", "deploy"}, {"/api/app/rollback", "rollback"}, {"/api/app/start", "app-iniciado"}, {"/api/app/stop", "app-parado"}, {"/api/app/restart", "app-reiniciado"},
         {"/api/db/create", "banco-criado"}, {"/api/db/delete", "banco-apagado"}, {"/api/db/sql", "sql"},
         {"/api/bucket/create", "bucket-criado"}, {"/api/bucket/update", "bucket-alterado"}, {"/api/bucket/delete", "bucket-apagado"},
         {"/api/bucket/upload", "bucket-envio"}, {"/api/bucket/rm", "bucket-exclusao"}, {"/api/bucket/mv", "bucket-movido"}, {"/api/bucket/mkdir", "bucket-pasta"},

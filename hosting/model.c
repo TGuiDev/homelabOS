@@ -1,7 +1,7 @@
 #include "hosting.h"
 
 /* ---------- config ---------- */
-struct Cfg cfg = {.port = 8430, .sandbox = 1, .bind = "127.0.0.1", .admin = "admin", .web = "web", .data = "data", .dash = "80,8081", .tunnel = "hosting",
+struct Cfg cfg = {.port = 8430, .sandbox = 1, .bind = "127.0.0.1", .admin = "admin", .web = "web", .data = "data", .dash = "80,8081", .tunnel = "hosting", .health = 60,
                   .git_base = "https://github.com/", .cf_api = "https://api.cloudflare.com/client/v4"};
 
 void cfg_load(const char *file) {
@@ -20,6 +20,7 @@ void cfg_load(const char *file) {
         if (!strcmp(l, "port")) cfg.port = atoi(v);
         if (!strcmp(l, "sandbox")) cfg.sandbox = atoi(v);
         if (!strcmp(l, "behind_proxy")) cfg.behind_proxy = atoi(v);
+        if (!strcmp(l, "health_timeout")) cfg.health = atoi(v);
     }
     fclose(f);
 }
@@ -77,7 +78,7 @@ void app_save(App *a) { // chamar travado
     snprintf(p, sizeof p, "%s/app.conf", d);
     sb b = {0};
     sb_f(&b, "name=%s\nowner=%s\nrepo=%s\nbranch=%s\ntoken=%s\nbuild=%s\nstart=%s\nruntime=%s\nhost=%s\ndb=%s\nbucket=%s\nsecret=%s\nvolume=%s\n", a->name, a->owner, a->repo, a->branch, a->token, a->build, a->start, a->runtime, a->host, a->db, a->bucket, a->secret, a->volume);
-    sb_f(&b, "port=%d\niport=%d\ncport=%d\nmem=%d\nautodeploy=%d\nwant=%d\nexpose=%d\ncommit=%s\nmsg=%s\ndeployed=%lld\nrt=%s\nlast=%s\nupname=%s\nnat=%d\n", a->port, a->iport, a->cport, a->mem, a->autodeploy, a->want, a->expose, a->commit, a->msg, (long long)a->deployed, a->rt, a->last, a->upname, a->nat);
+    sb_f(&b, "port=%d\niport=%d\ncport=%d\nmem=%d\nautodeploy=%d\nwant=%d\nexpose=%d\ncommit=%s\nmsg=%s\ndeployed=%lld\nrt=%s\nlast=%s\nupname=%s\nnat=%d\nrel=%lld\nhold=%d\n", a->port, a->iport, a->cport, a->mem, a->autodeploy, a->want, a->expose, a->commit, a->msg, (long long)a->deployed, a->rt, a->last, a->upname, a->nat, a->rel, a->hold);
     for (char *s = a->env; *s;) { size_t n = strcspn(s, "\n"); sb_add(&b, "env=", 4); sb_add(&b, s, n); sb_add(&b, "\n", 1); s += n + (s[n] ? 1 : 0); }
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); // guarda token do GitHub: só o dono lê
     if (fd >= 0) { if (write(fd, b.p, b.n) < 0) {} close(fd); }
@@ -104,6 +105,7 @@ void app_load(const char *id) {
             kvs(l, "commit", a->commit, sizeof a->commit) || kvs(l, "msg", a->msg, sizeof a->msg) || kvs(l, "rt", a->rt, sizeof a->rt) || kvs(l, "last", a->last, sizeof a->last) || kvs(l, "upname", a->upname, sizeof a->upname)) continue;
         if (kvn(l, "port", &v)) a->port = v; else if (kvn(l, "iport", &v)) a->iport = v; else if (kvn(l, "cport", &v)) a->cport = v; else if (kvn(l, "mem", &v)) a->mem = v;
         else if (kvn(l, "nat", &v)) a->nat = v; else if (kvn(l, "expose", &v)) a->expose = v; else if (kvn(l, "autodeploy", &v)) a->autodeploy = v; else if (kvn(l, "want", &v)) a->want = v; else if (kvn(l, "deployed", &v)) a->deployed = v;
+        else if (kvn(l, "rel", &v)) a->rel = v; else if (kvn(l, "hold", &v)) a->hold = v;
         else if (!strncmp(l, "env=", 4) && strlen(a->env) + strlen(l) < sizeof a->env - 2) { strcat(a->env, l + 4); strcat(a->env, "\n"); }
     }
     fclose(f);

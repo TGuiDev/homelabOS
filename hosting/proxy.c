@@ -1,7 +1,7 @@
 #include "hosting.h"
 
 /* --- proxy --- */
-typedef struct { char id[32]; int port, iport, expose, fd; volatile int stop; } Lis;
+typedef struct { char id[32]; int port, iport, expose, fd; volatile int stop; } Lis; // iport muda no lugar (troca sem downtime): ler com __atomic
 typedef struct { char id[32]; int iport, c; struct in_addr peer; } PxCtx;
 static Lis *lis[MAXAPP];
 static int pxconn;
@@ -148,7 +148,7 @@ static void *lis_thread(void *arg) {
         if (c < 0) continue;
         PxCtx *x = malloc(sizeof *x); pthread_t t;
         if (!x || __atomic_add_fetch(&pxconn, 1, __ATOMIC_RELAXED) > 512) { if (x) __atomic_fetch_sub(&pxconn, 1, __ATOMIC_RELAXED); free(x); close(c); continue; }
-        snprintf(x->id, sizeof x->id, "%s", L->id); x->iport = L->iport; x->c = c; x->peer = pa.sin_addr;
+        snprintf(x->id, sizeof x->id, "%s", L->id); x->iport = __atomic_load_n(&L->iport, __ATOMIC_RELAXED); x->c = c; x->peer = pa.sin_addr;
         if (pthread_create(&t, &at, px_conn, x)) { __atomic_fetch_sub(&pxconn, 1, __ATOMIC_RELAXED); free(x); close(c); }
     }
     close(L->fd); free(L);
@@ -166,7 +166,10 @@ void *proxy_mgr(void *arg) {
         pthread_mutex_unlock(&gmx);
         for (int i = 0; i < MAXAPP; i++) if (lis[i]) {
             int keep = 0;
-            for (int k = 0; k < nw; k++) if (!strcmp(w[k].id, lis[i]->id) && w[k].port == lis[i]->port && w[k].iport == lis[i]->iport && w[k].expose == lis[i]->expose) keep = 1;
+            for (int k = 0; k < nw; k++) if (!strcmp(w[k].id, lis[i]->id) && w[k].port == lis[i]->port && w[k].expose == lis[i]->expose) {
+                keep = 1; // só a porta interna mudou (deploy novo): a escuta pública continua aberta e as conexões novas vão para a porta nova
+                if (w[k].iport != lis[i]->iport) __atomic_store_n(&lis[i]->iport, w[k].iport, __ATOMIC_RELAXED);
+            }
             if (!keep) { lis[i]->stop = 1; lis[i] = NULL; }
         }
         for (int k = 0; k < nw; k++) {

@@ -47,7 +47,7 @@ extern char **environ;
 
 /* ---------- configuração ---------- */
 struct Cfg {
-    int port, sandbox, behind_proxy;
+    int port, sandbox, behind_proxy, health; // health: segundos que uma versão nova tem para responder antes da troca
     char web[PATH_MAX], data[PATH_MAX], dash[64], tunnel[48], git_base[128], cf_api[96];
     char bind[48], admin[32], native[128], cert_domain[128]; // admin: nome do administrador (token da API, domínio do cloudflared); native: quem mais pode rodar comandos no servidor
 };
@@ -65,10 +65,15 @@ typedef struct {
     char id[32], name[64], owner[16], repo[96], branch[64], token[128], build[400], start[400], runtime[8], host[128], db[40], bucket[40], secret[33], volume[96], env[2048];
     char commit[41], msg[120], rt[8], last[160], upname[100];
     int nat; // 1 = pode rodar comandos nativos no servidor (a última edição foi de quem tem esse direito)
+    long long rel; // versão no ar (apps/<id>/rel/<rel>, imagem hs-<id>:<rel>); 0 = app antigo, que roda de src/ e da imagem :latest
+    int hold; // 1 = depois de um rollback: deploy automático (webhook e verificação) pausado até o próximo deploy manual
     int port, iport, cport, mem, autodeploy, want, expose; // port = pública (proxy), iport = onde o app de verdade escuta (127.0.0.1)
     time_t deployed;
     // execução, não persiste
     pid_t pid, pgid; time_t started, nextstart, term_at, pg_kill, dstart; int fails, restarts, deploying, stop_req, respawn;
+    // troca sem downtime: a versão nova (n*) sobe ao lado, numa porta interna própria, e só vira a principal depois de responder;
+    // a antiga (o*) segue atendendo o que já estava em andamento e é desligada alguns segundos depois da troca
+    int cand, ndied, niport, oiport; pid_t npid, opid; long long nrel, orel; time_t nstarted, o_term, o_kill; char nrt[8], nstart[400];
 } App;
 typedef struct { int used; char id[40], name[64], engine[12], owner[16], user[40], pw[33]; time_t created; } Db;
 typedef struct { int used; char name[128], owner[16], token[96]; int cert; } Domain;
@@ -89,6 +94,10 @@ typedef struct {
 } Req;
 
 typedef struct { char ip[64], method[12], path[300], ua[240], ref[240], host[128], country[8]; int status, ms; long long bin, bout; } Hit;
+
+#define KEEP_REL 3 // versões guardadas por app para o rollback (a que está no ar sempre fica)
+
+typedef struct { char rt[8], commit[41], msg[120], start[400]; } RelMeta; // como subir uma versão guardada
 
 struct Tools { int git, podman, cloudflared, psql, mysql, pg_up, my_up; char mybin[12]; };
 
@@ -175,7 +184,13 @@ void tunnel_write_cfg(void);
 int port_free(int p);
 int pick_port(void);
 int pick_iport(void);
-int deploy_start(const char *id, const char *trig);
+int deploy_start(const char *id, const char *trig, long long rel);
+void rel_dir(char *o, size_t c, const char *id, long long rel);
+void rel_image(char *o, size_t c, const char *id, long long rel);
+void rel_ctr(char *o, size_t c, const char *id, long long rel);
+int rel_meta_read(const char *id, long long rel, RelMeta *m);
+int rel_list(const char *id, long long *out, int max);
+void rel_drop(const char *id, long long rel, int pod);
 void *prober(void *arg);
 void *supervisor(void *arg);
 void *poller(void *arg);
