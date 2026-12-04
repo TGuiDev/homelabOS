@@ -530,6 +530,19 @@ stop_hosting; "$T/hosting" -c "$T/hosting.conf" 2>>"$T/err.log" & sleep 3
 check "bucket: configuração e totais sobrevivem ao reinício" 'api ana GET /api/overview | python3 -c "import sys,json; b={x[\"id\"]:x for x in json.load(sys.stdin)[\"buckets\"]}; assert b[\"fotos-da-casa\"][\"public\"]==1 and b[\"fotos-da-casa\"][\"files\"]==2 and \"comum\" in b"'
 check "bucket: apagar remove pasta e configuração (beto não apaga o da ana)" 'BK=$H bkapi fotos-da-casa delete | grep -q "não encontrado" && [ -d "$APP/buckets/fotos-da-casa" ] && bkapi fotos-da-casa delete | grep -q ok && [ ! -e "$APP/buckets/fotos-da-casa" ] && [ ! -e "$APP/buckets/fotos-da-casa.conf" ] && ! api ana GET /api/overview | grep -q fotos-da-casa'
 
+check "linha de 1 caractere no fim do cabeçalho: o corpo não vira cabeçalho (achado do fuzzer)" 'R=$(printf "GET /api/me HTTP/1.1\r\nX\r\n\r\nCookie: hl=$J\r\n\r\n" | python3 -c "import socket,sys; s=socket.create_connection((\"127.0.0.1\",$PORT)); s.sendall(sys.stdin.buffer.read()); print(s.recv(200).decode(errors=\"replace\").split(chr(13))[0])"); echo "$R" | grep -q " 401"'
+# auditoria
+AU=$APP/audit.log
+check "auditoria: arquivo 0600, uma linha por ação com 5 campos" '[ "$(stat -c %a "$AU")" = 600 ] && awk -F"\t" "NF!=5{bad=1} END{exit bad}" "$AU"'
+check "auditoria: criar app, banco, bucket e domínio registra quem e o quê" 'grep -q "	ana	127.0.0.1	app-salvo	Site Privado \[site-privado\] criada" "$AU" && grep -q "	beto	[^	]*	banco-criado	Comum (mysql) \[h_comum\] compartilhado" "$AU" && grep -q "	ana	[^	]*	banco-apagado	" "$AU" && grep -q "	bucket-criado	" "$AU" && grep -q "	dominio-adicionado	" "$AU"'
+check "auditoria: deploy pelo webhook fica como github" 'grep -q "	github	[^	]*	deploy	\[site-privado\] push em main (webhook)" "$AU"'
+check "auditoria: SQL guarda só o tipo do comando, nunca o texto" 'grep -q "	sql	Explora \[h_explora\]: SELECT" "$AU" && ! grep -qi "from \|where " "$AU"'
+check "auditoria: falhas (404, 409...) não viram linha" '! grep -q "	app-apagado	nao-existe" "$AU" && api ana POST "/api/app/delete?id=nao-existe" >/dev/null && ! grep -q "nao-existe" "$AU"'
+check "auditoria: arquivos que um app mexe com o token do bucket não entram" '! grep -q "bucket-envio	\[tok\]" "$AU"'
+check "auditoria: token da API aparece como (API)" '[ "$(curl -s -o /dev/null -w %{http_code} -X POST -H "Authorization: Bearer $(cat "$APP/api_token")" -H "X-Requested-With: hosting" --data "hook_host=" http://127.0.0.1:$PORT/api/settings)" = 200 ] && grep -q "	ana (API)	127.0.0.1	configuracoes	endereço de webhooks: (nenhum)" "$AU"'
+check "auditoria: o administrador lê tudo; o beto só as próprias linhas" 'api ana GET "/api/audit?n=500" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d[\"admin\"]==1 and {e[\"user\"] for e in d[\"entries\"]} >= {\"ana\",\"beto\",\"github\"}" && api beto GET "/api/audit?n=500" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d[\"admin\"]==0 and d[\"entries\"] and all(e[\"user\"]==\"beto\" for e in d[\"entries\"])"'
+check "auditoria: sem login => 401" '[ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT/api/audit)" = 401 ]'
+
 stop_hosting
 check "ao desligar as estatísticas são gravadas (hora atual e tops do dia)" '[ -s "$APP/apps/estatico/stats.cur" ] && ls "$APP"/apps/estatico/top-*.tsv >/dev/null'
 check "IP puro nunca vai para o disco (só hash com sal)" '! grep -rqF "203.0.113" "$APP" && [ "$(stat -c %a "$APP/stats.salt")" = 600 ]'

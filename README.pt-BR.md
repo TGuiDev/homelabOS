@@ -2,7 +2,7 @@
 
 Um painel minúsculo, sem dependências, para o servidor de casa, escrito em C. Dois programas, sem frameworks, sem banco de dados, sem etapa de build de JavaScript.
 
-- **homelabOS**: métricas ao vivo (CPU, memória, temperatura, rede, potência com custo de energia), gerenciador de arquivos de uma pasta compartilhada, atalhos e login com uma segunda conta opcional de "gestor".
+- **homelabOS**: métricas ao vivo (CPU, memória, temperatura, rede, potência com custo de energia), gerenciador de arquivos de uma pasta compartilhada, atalhos e login com dois fatores (TOTP) opcional e uma segunda conta opcional de "gestor". Logins, deploys, exclusões e outras mudanças ficam num log de auditoria que aparece no painel (*Atividade*).
 - **Hospedagem** (`hosting/`): plataforma de apps no estilo Dokploy. Deploy pelo GitHub (webhook ou verificação periódica) ou por upload de zip/tar.gz, execução em container (Podman rootless) ou em processo com sandbox, bancos PostgreSQL/MariaDB, publicação por Cloudflare Tunnel e estatísticas de visitantes sem guardar IP.
 
 | Visão geral | Hospedagem: aplicações |
@@ -26,7 +26,8 @@ Precisa de Linux, `gcc` e `make`. A Hospedagem usa também `git`, `curl`, `pytho
 
 ```sh
 make                 # compila homelabos/homelabos e hosting/hosting
-make test            # testes herméticos (nada toca no seu sistema)
+make test            # testes herméticos + corpus de fuzzing (nada toca no seu sistema)
+make fuzz-run        # opcional: libFuzzer nos parsers HTTP (precisa de clang), veja fuzz/README.md
 
 # testar localmente, sem root
 cp homelabos/homelab.conf.example homelabos/homelab.conf
@@ -40,7 +41,7 @@ Instalar os dois como serviços systemd (código em `/opt`, do root; dados em `/
 sudo bash deploy/install.sh --hosting
 ```
 
-Por padrão os painéis escutam em `127.0.0.1`. Para acessar pela rede local, ponha `bind=<ip do servidor>` na configuração. O painel é HTTP puro: use Tailscale/WireGuard ou um proxy reverso com TLS antes de sair de uma rede confiável.
+Por padrão os painéis escutam em `127.0.0.1`. Para acessar pela rede local, ponha `bind=<ip do servidor>` na configuração. O painel em si fala HTTP puro: coloque HTTPS na frente antes de sair de uma rede confiável. O [`docs/HTTPS.md`](docs/HTTPS.md) explica Tailscale Serve e Caddy, e `sudo bash deploy/https.sh tailscale` (ou `caddy <nome>`) configura tudo, inclusive o cookie `Secure`.
 
 A Hospedagem usa o login do homelabOS: pergunta à porta do homelabOS quem é o dono do cookie e qual o papel. Detalhes em [`hosting/README.md`](hosting/README.md).
 

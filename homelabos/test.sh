@@ -61,6 +61,7 @@ check "POST autenticado sem o cabeçalho anti-CSRF => 403 (poweroff não dispara
 check "POST autenticado de outra origem (cabeçalho errado) => 403" '[ "$(code ana /api/fs/delete?path=/docs/a.txt -X POST -H "X-Requested-With: x")" = 403 ] && [ -e "$T/root/docs/a.txt" ]'
 check "cookie com nome parecido (xhl=) não autentica" 'TOK=$(awk "/hl\t/ {print \$7}" "$T/ck.ana"); [ "$(curl -s -o /dev/null -w %{http_code} -H "Cookie: xhl=$TOK" $BASE/api/me)" = 401 ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Cookie: a=b; hl=$TOK" $BASE/api/me)" = 200 ]'
 check "token curto/prefixo não autentica" 'TOK=$(awk "/hl\t/ {print \$7}" "$T/ck.ana"); [ "$(curl -s -o /dev/null -w %{http_code} -H "Cookie: hl=${TOK:0:31}" $BASE/api/me)" = 401 ]'
+check "linha de 1 caractere no fim do cabeçalho: o corpo não vira cabeçalho (achado do fuzzer)" 'TOK=$(awk "/hl\t/ {print \$7}" "$T/ck.ana"); R=$(printf "GET /api/me HTTP/1.1\r\nX\r\n\r\nCookie: hl=%s\r\n\r\n" "$TOK" | python3 -c "import socket,sys; s=socket.create_connection((\"127.0.0.1\",$PORT)); s.sendall(sys.stdin.buffer.read()); print(s.recv(200).decode(errors=\"replace\").split(chr(13))[0])"); echo "$R" | grep -q " 401"'
 
 # gerenciador de arquivos
 check "lista a pasta compartilhada" 'get ana "/api/fs/list?path=/docs" | grep -q a.txt'

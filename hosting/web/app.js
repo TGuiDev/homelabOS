@@ -532,6 +532,31 @@ $("#dp-app").addEventListener("change", loadDeploys);
 $("#dp-res").addEventListener("change", () => { if (DP) drawDeploys(); });
 setInterval(() => { if (!document.hidden) loadDeploys(); }, 4000);
 
+/* ---------- atividade (log de auditoria) ---------- */
+const AU_NAMES = { "app-salvo": "Aplicação salva", "app-arquivo": "Arquivo enviado", "app-apagado": "Aplicação apagada", "webhook-criado": "Webhook criado", deploy: "Deploy",
+  "app-iniciado": "Iniciou", "app-parado": "Parou", "app-reiniciado": "Reiniciou", "banco-criado": "Banco criado", "banco-apagado": "Banco apagado", sql: "Comando SQL",
+  "bucket-criado": "Pasta criada", "bucket-alterado": "Pasta alterada", "bucket-apagado": "Pasta apagada", "bucket-envio": "Arquivo na pasta", "bucket-exclusao": "Arquivo excluído",
+  "bucket-movido": "Arquivo movido", "bucket-pasta": "Subpasta criada", "dominio-adicionado": "Domínio adicionado", "dominio-removido": "Domínio removido", configuracoes: "Configurações" };
+let AU = null;
+async function loadAudit() {
+  try { const r = await api("/api/audit?n=500"); if (r.ok) AU = await r.json(); } catch {}
+  drawAudit();
+}
+function drawAudit() {
+  const body = $("#au-body"); if (!AU) { body.replaceChildren(); return; }
+  $("#au-notes").textContent = AU.admin ? "Tudo o que foi feito na Hospedagem, por qualquer usuário. Os mais recentes primeiro." : "Suas ações na Hospedagem. Os mais recentes primeiro.";
+  const q = $("#au-filter").value.trim().toLowerCase();
+  const rows = AU.entries.filter((e) => !q || [e.user, e.ip, e.action, AU_NAMES[e.action] || "", e.detail].join(" ").toLowerCase().includes(q));
+  body.replaceChildren(rows.length
+    ? h("div", { class: "card dp-card" }, h("table", { class: "hist dp" },
+        h("thead", {}, h("tr", {}, ...["Quando", "Quem", "Ação", "Detalhe", "IP"].map((x, i) => h("th", { class: i === 4 ? "r" : "" }, x)))),
+        h("tbody", {}, ...rows.map((e) => h("tr", {},
+          h("td", { title: new Date(e.ts * 1000).toLocaleString("pt-BR") }, fdate(e.ts)), h("td", {}, h("b", {}, e.user)), h("td", {}, AU_NAMES[e.action] || e.action),
+          h("td", { class: "dp-msg" }, e.detail), h("td", { class: "r" }, e.ip))))))
+    : h("div", { class: "card empty" }, h("b", {}, q ? "Nada com esse filtro" : "Nenhuma atividade ainda"), h("span", {}, "Criar, publicar, parar ou apagar aplicações, bancos, pastas e domínios aparece aqui.")));
+}
+$("#au-filter").addEventListener("input", drawAudit);
+
 /* ---------- explorador de banco ---------- */
 let X = null; // {id, db, tables, sel, tab, page, sort, dir, seq, sql}
 const enc = encodeURIComponent;
@@ -732,7 +757,7 @@ $("#bk-form").addEventListener("submit", async (e) => {
 });
 
 /* ---------- rotas e atualização ---------- */
-const TITLES = { apps: "Aplicações", estatisticas: "Estatísticas", deploys: "Histórico de deploys", bancos: "Bancos de dados", arquivos: "Arquivos", dominios: "Domínios" };
+const TITLES = { apps: "Aplicações", estatisticas: "Estatísticas", deploys: "Histórico de deploys", bancos: "Bancos de dados", arquivos: "Arquivos", dominios: "Domínios", atividade: "Atividade" };
 function route() {
   const [h0, ...sub] = location.hash.slice(1).split("/"), v = TITLES[h0] ? h0 : "apps";
   const dec = (x) => { try { return decodeURIComponent(x); } catch { return x; } };
@@ -744,6 +769,7 @@ function route() {
   scrollTo(0, 0);
   if (v === "estatisticas") { stFill(); loadStats(); }
   if (v === "deploys") { dpFill(); loadDeploys(); }
+  if (v === "atividade") loadAudit();
   if (dbx) openDbx(dec(sub[0]));
   if (v === "arquivos" && D) {
     const id = dec(sub[0] || ""), path = sub.slice(1).map(dec).join("/");

@@ -3,6 +3,11 @@ port=8080
 # Endereço onde o painel escuta. 127.0.0.1 = só este computador (padrão seguro).
 # Para a rede local ponha o IP da máquina (ou 0.0.0.0); só faça isso com password_hash definido.
 bind=127.0.0.1
+# Atrás de um proxy HTTPS (Caddy, Tailscale Serve; ver docs/HTTPS.md ou sudo bash deploy/https.sh):
+#   secure_cookie=1  manda o cookie de sessão só por HTTPS (o login por http:// deixa de funcionar)
+#   trust_proxy=1    usa o IP do cliente que o proxy manda em X-Forwarded-For (só aceito de 127.0.0.1)
+#secure_cookie=0
+#trust_proxy=0
 # Nomes das contas. O gestor é opcional: vê só o painel do servidor (sem arquivos, sem desligar).
 admin=admin
 #manager=gestor

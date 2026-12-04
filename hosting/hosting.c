@@ -625,6 +625,32 @@ static void tunnel_write_cfg(void) { // chamar travado
     spit(p, b.p); free(b.p);
 }
 
+/* ---------- log de auditoria: data/audit.log, uma linha por ação: "época\tusuário\tip\tação\tdetalhe" ----------
+   Quem criou, alterou, publicou, parou ou apagou app, banco, bucket e domínio; consultas SQL (só o tipo do comando, nunca o texto);
+   deploys disparados pelo GitHub. Passou de 1 MB vira audit.log.1 (uma geração). Tabs e quebras de linha nos campos viram espaço. */
+#define AUDIT_MAX (1024 * 1024)
+static pthread_mutex_t aumx = PTHREAD_MUTEX_INITIALIZER;
+static void au_clean(char *o, size_t cap, const char *s) {
+    size_t n = 0;
+    for (; s && *s && n + 1 < cap; s++) o[n++] = ((unsigned char)*s < 0x20 || *s == 0x7f) ? ' ' : *s;
+    o[n] = 0;
+}
+static void audit(const char *user, const char *ip, const char *action, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void audit(const char *user, const char *ip, const char *action, const char *fmt, ...) {
+    char det[600] = "", d2[600], u[48], i[64], a[48], p[PATH_MAX], p1[PATH_MAX + 4], line[900];
+    if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(det, sizeof det, fmt, ap); va_end(ap); }
+    au_clean(d2, sizeof d2, det); au_clean(u, sizeof u, user && *user ? user : "-"); au_clean(i, sizeof i, ip && *ip ? ip : "-"); au_clean(a, sizeof a, action);
+    int n = snprintf(line, sizeof line, "%lld\t%s\t%s\t%s\t%s\n", (long long)time(NULL), u, i, a, d2);
+    if (n >= (int)sizeof line) { n = sizeof line - 1; line[n - 1] = '\n'; }
+    dpath(p, sizeof p, "audit.log"); snprintf(p1, sizeof p1, "%s.1", p);
+    pthread_mutex_lock(&aumx);
+    struct stat st;
+    if (!stat(p, &st) && st.st_size > AUDIT_MAX) rename(p, p1);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) { if (write(fd, line, n) != n) { /* disco cheio: segue */ } close(fd); }
+    pthread_mutex_unlock(&aumx);
+}
+
 /* ---------- ciclo de vida dos apps ---------- */
 #define KEEP_LOGS 30 // logs de deploy guardados por app (o histórico em history.tsv não é podado)
 static void hist_add(const char *id, time_t ts, const char *sha, const char *msg, const char *trig, const char *res, long secs) {
@@ -1167,7 +1193,10 @@ static void *poller(void *arg) {
             char *av[] = {"git", "ls-remote", url, ref, NULL};
             RunOpt ro = {.fd = -1, .out = &o, .env = env, .to = 30};
             int rc = run(av, &ro);
-            if (!rc && o.p && strlen(o.p) >= 40 && strncmp(o.p, cm[i], 40) && isxdigit((unsigned char)o.p[0])) { pthread_mutex_lock(&gmx); deploy_start(ids[i], "poll"); pthread_mutex_unlock(&gmx); }
+            if (!rc && o.p && strlen(o.p) >= 40 && strncmp(o.p, cm[i], 40) && isxdigit((unsigned char)o.p[0])) {
+                pthread_mutex_lock(&gmx); int dr = deploy_start(ids[i], "poll"); pthread_mutex_unlock(&gmx);
+                if (!dr) audit("github", "-", "deploy", "[%s] commit novo %.12s em %s (verificação periódica)", ids[i], o.p, br[i]);
+            }
             free(o.p);
         }
     }
@@ -1177,6 +1206,7 @@ static void *poller(void *arg) {
 /* ---------- http ---------- */
 typedef struct {
     char method[8], path[512], query[2048], cookie[256], ip[48], xhr[24], sig[80], event[24], authz[160], range[64];
+    int loop; // conexão veio do próprio servidor (cloudflared, proxy reverso): só então valem os cabeçalhos com o IP real
     int chunked;
     int public; // veio pela internet (túnel do Cloudflare ou outro proxy reverso): só /hook/
     long long clen;
@@ -1194,7 +1224,12 @@ static int send_all(int fd, const char *p, size_t n) {
     while (n) { ssize_t r = send(fd, p, n, MSG_NOSIGNAL); if (r <= 0) return -1; p += r; n -= r; }
     return 0;
 }
+static __thread int au_code;        // último status respondido nesta thread (a auditoria só grava o que deu certo)
+static __thread char au_det[400];   // detalhe da ação, preenchido pelo handler (nome, id...)
+static void au_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void au_note(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vsnprintf(au_det, sizeof au_det, fmt, ap); va_end(ap); }
 static void reply(int c, int code, const char *ctype, const char *body, size_t n, const char *extra) {
+    au_code = code;
     char h[768];
     int l = snprintf(h, sizeof h, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n%s\r\n",
                      code, status_text(code), ctype, n, extra ? extra : "");
@@ -1328,20 +1363,23 @@ static int user_ok(const char *u) { // nome seguro para virar "dono" gravado em 
     for (; *u; u++) if (!isalnum((unsigned char)*u) && !strchr("_-.", *u)) return 0;
     return 1;
 }
+static int hl_tok(const char *cookie, char tok[33]) { // cookie "hl" com o nome exato (não vale "xhl=") e 32 hex; 0 se não houver
+    for (const char *p = cookie; *p;) {
+        while (*p == ' ' || *p == ';') p++;
+        size_t n = strcspn(p, ";");
+        if (n == 35 && !strncmp(p, "hl=", 3) && strspn(p + 3, "0123456789abcdef") == 32) { memcpy(tok, p + 3, 32); tok[32] = 0; return 1; }
+        p += n;
+    }
+    return 0;
+}
 static const char *auth(const Req *rq) {
     if (rq->authz[0]) {
         if (!bearer_ok(rq->authz)) return NULL;
         pthread_mutex_lock(&acmx); const char *u = intern(cfg.admin, 1); pthread_mutex_unlock(&acmx);
         return u;
     }
-    char tok[33] = ""; // cookie "hl" com o nome exato (não vale "xhl=") e 32 hex
-    for (const char *p = rq->cookie; *p;) {
-        while (*p == ' ' || *p == ';') p++;
-        size_t n = strcspn(p, ";");
-        if (n == 35 && !strncmp(p, "hl=", 3) && strspn(p + 3, "0123456789abcdef") == 32) { memcpy(tok, p + 3, 32); break; }
-        p += n;
-    }
-    if (!tok[0]) return NULL;
+    char tok[33] = "";
+    if (!hl_tok(rq->cookie, tok)) return NULL;
     pthread_mutex_lock(&acmx);
     for (int i = 0; i < 16; i++) if (ac[i].exp > time(NULL) && ct_eq(ac[i].tok, tok)) { const char *u = ac[i].user; pthread_mutex_unlock(&acmx); return u; }
     pthread_mutex_unlock(&acmx);
@@ -1365,6 +1403,47 @@ static const char *auth(const Req *rq) {
     return NULL;
 }
 
+
+// GET /api/audit?n=200: mais recentes primeiro. O administrador vê tudo; os outros só as próprias ações.
+static void audit_reply(int c, const Req *rq, const char *me) {
+    char nb[16]; fget(rq->query, "n", nb, sizeof nb);
+    int want = atoi(nb), adm = is_admin(me);
+    if (want <= 0 || want > 2000) want = 200;
+    char p[PATH_MAX], p1[PATH_MAX + 4]; dpath(p, sizeof p, "audit.log"); snprintf(p1, sizeof p1, "%s.1", p);
+    const char *files[2] = {p, p1};
+    size_t ml = strlen(me);
+    sb b = {0}; int got = 0;
+    sb_add(&b, "{\"admin\":", 9); sb_add(&b, adm ? "1" : "0", 1); sb_add(&b, ",\"entries\":[", 12);
+    pthread_mutex_lock(&aumx);
+    for (int f = 0; f < 2 && got < want; f++) {
+        int fd = open(files[f], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st; char *all = NULL; ssize_t len = 0;
+        if (!fstat(fd, &st) && st.st_size > 0 && st.st_size <= 4 * AUDIT_MAX && (all = malloc(st.st_size + 1))) { len = read(fd, all, st.st_size); if (len < 0) len = 0; all[len] = 0; }
+        close(fd);
+        if (!all) continue;
+        char *end = all + len;
+        while (end > all && got < want) {
+            if (end[-1] == '\n') *--end = 0;
+            char *ls = end; while (ls > all && ls[-1] != '\n') ls--;
+            char *fld[5] = {0}; int nf = 0;
+            for (char *q = ls; nf < 5; ) { fld[nf++] = q; char *t = nf < 5 ? strchr(q, '\t') : NULL; if (!t) break; *t = 0; q = t + 1; }
+            // "ana (API)" também é da ana
+            if (nf == 5 && (adm || (!strncmp(fld[1], me, ml) && (!fld[1][ml] || fld[1][ml] == ' ')))) {
+                if (got++) sb_add(&b, ",", 1);
+                sb_f(&b, "{\"ts\":%lld,\"user\":", atoll(fld[0])); sb_str(&b, fld[1]);
+                sb_add(&b, ",\"ip\":", 6); sb_str(&b, fld[2]); sb_add(&b, ",\"action\":", 10); sb_str(&b, fld[3]);
+                sb_add(&b, ",\"detail\":", 10); sb_str(&b, fld[4]); sb_add(&b, "}", 1);
+            }
+            end = ls;
+        }
+        free(all);
+    }
+    pthread_mutex_unlock(&aumx);
+    sb_add(&b, "]}", 2);
+    reply(c, 200, "application/json", b.p, b.n, NULL);
+    free(b.p);
+}
 
 /* ---------- estatísticas + proxy contador ----------
    Cada app tem um proxy na porta pública (a do túnel e da rede). O app de verdade escuta em 127.0.0.1:<iport>.
@@ -1617,6 +1696,48 @@ static void ck_strip(sb *up, const char *l, size_t ll) {
     if (kept.n) { LIT(up, "Cookie: "); sb_add(up, kept.p, kept.n); LIT(up, "\r\n"); }
     free(kept.p);
 }
+/* Proxy contador: lê o cabeçalho do visitante (buf termina em "\r\n\r\n" em he) para as estatísticas e monta em `up` a requisição
+   que vai para o app (sem o cookie do painel, sem Connection/Keep-Alive, com X-Forwarded-For). Separado para o fuzzer (fuzz/). */
+static int px_head(char *buf, char *he, size_t len, struct in_addr pa, Hit *h, sb *up, int *upg) {
+    char cfip[64] = "", target[400] = "", cc[16] = "";
+    int has_xff = 0;
+    size_t headlen = he + 4 - buf;
+    *he = 0; // a primeira passada trata o cabeçalho como texto
+    if (sscanf(buf, "%11s %399s", h->method, target) != 2) return -1;
+    snprintf(h->path, sizeof h->path, "%s", target);
+    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l, "\r\n")) { // l já passou do \r\n anterior: buscar de l (l + 2 pulava o fim numa linha de 1 caractere)
+        l += 2;
+        if (hdr_is(l, "user-agent")) hdr_val(l, h->ua, sizeof h->ua);
+        else if (hdr_is(l, "referer")) hdr_val(l, h->ref, sizeof h->ref);
+        else if (hdr_is(l, "host")) hdr_val(l, h->host, sizeof h->host);
+        else if (hdr_is(l, "cf-connecting-ip")) hdr_val(l, cfip, sizeof cfip);
+        else if (hdr_is(l, "cf-ipcountry")) { hdr_val(l, cc, sizeof cc); }
+        else if (hdr_is(l, "x-forwarded-for")) has_xff = 1;
+        else if (hdr_is(l, "upgrade")) *upg = 1;
+    }
+    char peer[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &pa, peer, sizeof peer);
+    // CF-Connecting-IP só vale vindo do cloudflared (loopback) e só com cara de endereço
+    int loop = (ntohl(pa.s_addr) >> 24) == 127;
+    snprintf(h->ip, sizeof h->ip, "%s", loop && cfip[0] && strspn(cfip, "0123456789abcdefABCDEF.:") == strlen(cfip) ? cfip : peer);
+    if (strlen(cc) == 2 && strcmp(cc, "XX") && strcmp(cc, "T1")) { h->country[0] = toupper((unsigned char)cc[0]); h->country[1] = toupper((unsigned char)cc[1]); }
+    // monta a requisição para o app: tira Connection/Keep-Alive (exceto em Upgrade) e fecha a conexão ao fim
+    sb_f(up, "%.*s\r\n", (int)strcspn(buf, "\r\n"), buf); // primeira linha (método, alvo, versão)
+    for (char *l = strstr(buf, "\r\n"); l; ) {
+        l += 2;
+        char *nx = strstr(l, "\r\n");
+        size_t ll = nx ? (size_t)(nx - l) : strlen(l);
+        if (ll && hdr_is(l, "cookie")) { ck_strip(up, l, ll); l = nx; continue; }
+        if (ll && !(!*upg && (hdr_is(l, "connection") || hdr_is(l, "proxy-connection") || hdr_is(l, "keep-alive")))) { sb_add(up, l, ll); LIT(up, "\r\n"); }
+        l = nx;
+    }
+    if (!*upg) LIT(up, "Connection: close\r\n");
+    if (!has_xff && !cfip[0]) sb_f(up, "X-Forwarded-For: %s\r\n", peer);
+    LIT(up, "\r\n");
+    size_t extra = len - headlen;
+    if (extra) sb_add(up, buf + headlen, extra);
+    h->bin = extra;
+    return 0;
+}
 static void *px_conn(void *arg) {
     PxCtx *x = arg; int c = x->c, u = -1;
     struct timeval tv = {5, 0}; // cabeçalho: no máximo 10 s no total (slowloris)
@@ -1635,45 +1756,9 @@ static void *px_conn(void *arg) {
     tv.tv_sec = 30; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     Hit h = {0};
-    char cfip[64] = "", target[400] = "", cc[16] = "";
-    int upg = 0, has_xff = 0;
-    size_t headlen = he + 4 - buf;
-    *he = 0; // a primeira passada trata o cabeçalho como texto
-    if (sscanf(buf, "%11s %399s", h.method, target) != 2) goto done;
-    snprintf(h.path, sizeof h.path, "%s", target);
-    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
-        l += 2;
-        if (hdr_is(l, "user-agent")) hdr_val(l, h.ua, sizeof h.ua);
-        else if (hdr_is(l, "referer")) hdr_val(l, h.ref, sizeof h.ref);
-        else if (hdr_is(l, "host")) hdr_val(l, h.host, sizeof h.host);
-        else if (hdr_is(l, "cf-connecting-ip")) hdr_val(l, cfip, sizeof cfip);
-        else if (hdr_is(l, "cf-ipcountry")) { hdr_val(l, cc, sizeof cc); }
-        else if (hdr_is(l, "x-forwarded-for")) has_xff = 1;
-        else if (hdr_is(l, "upgrade")) upg = 1;
-    }
-    char peer[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &x->peer, peer, sizeof peer);
-    // CF-Connecting-IP só vale vindo do cloudflared (loopback) e só com cara de endereço
-    int loop = (ntohl(x->peer.s_addr) >> 24) == 127;
-    snprintf(h.ip, sizeof h.ip, "%s", loop && cfip[0] && strspn(cfip, "0123456789abcdefABCDEF.:") == strlen(cfip) ? cfip : peer);
-    if (strlen(cc) == 2 && strcmp(cc, "XX") && strcmp(cc, "T1")) { h.country[0] = toupper((unsigned char)cc[0]); h.country[1] = toupper((unsigned char)cc[1]); }
-    // monta a requisição para o app: tira Connection/Keep-Alive (exceto em Upgrade) e fecha a conexão ao fim
+    int upg = 0;
     sb up = {0};
-    sb_f(&up, "%.*s\r\n", (int)strcspn(buf, "\r\n"), buf); // primeira linha (método, alvo, versão)
-    for (char *l = strstr(buf, "\r\n"); l; ) {
-        l += 2;
-        char *nx = strstr(l, "\r\n");
-        size_t ll = nx ? (size_t)(nx - l) : strlen(l);
-        if (ll && hdr_is(l, "cookie")) { ck_strip(&up, l, ll); l = nx; continue; }
-        if (ll && !(!upg && (hdr_is(l, "connection") || hdr_is(l, "proxy-connection") || hdr_is(l, "keep-alive")))) { sb_add(&up, l, ll); LIT(&up, "\r\n"); }
-        l = nx;
-    }
-    if (!upg) LIT(&up, "Connection: close\r\n");
-    if (!has_xff && !cfip[0]) sb_f(&up, "X-Forwarded-For: %s\r\n", peer);
-    LIT(&up, "\r\n");
-    size_t extra = len - headlen;
-    if (extra) sb_add(&up, buf + headlen, extra);
-    h.bin = extra;
-
+    if (px_head(buf, he, len, x->peer, &h, &up, &upg)) { free(up.p); goto done; }
     u = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(x->iport), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     struct timeval ct = {3, 0};
@@ -2090,6 +2175,7 @@ static void api_app_save(int c, const Req *rq, const char *me) {
     char host[128]; snprintf(host, sizeof host, "%s", a->host);
     pthread_mutex_unlock(&gmx);
 
+    au_note("%s [%s]%s%s", n.name, n.id, created ? " criada" : " alterada", do_deploy ? " + deploy" : "");
     if (host[0] && strcmp(oldhost, host)) { App cp; App *cur; pthread_mutex_lock(&gmx); cur = app_find(n.id); if (cur) cp = *cur; pthread_mutex_unlock(&gmx); if (cur) app_expose(&cp, me, err, sizeof err); }
     sb o = {0};
     sb_f(&o, "{\"ok\":1,\"id\":\"%s\"", n.id);
@@ -2130,6 +2216,7 @@ static void api_app_action(int c, const Req *rq, const char *me, const char *act
         app_save(a);
     }
     pthread_mutex_unlock(&gmx);
+    au_note("%s [%s]", cp.name, cp.id);
     jok(c);
 }
 
@@ -2148,6 +2235,7 @@ static void api_app_delete(int c, const Req *rq, const char *me) {
         quiet(a1, 30); quiet(a2, 30); quiet(a3, 30);
     }
     char d[PATH_MAX]; app_dir(d, sizeof d, cp.id); rm_rf(d);
+    au_note("%s [%s]", cp.name, cp.id);
     jok(c);
 }
 
@@ -2190,6 +2278,7 @@ static void api_upload(int c, const Req *rq, const char *me) {
     if ((a = app_find(id))) { snprintf(a->upname, sizeof a->upname, "%s", base[0] ? base : "arquivo"); clean1(a->upname); app_save(a); }
     int rc = deploy_start(id, "upload");
     pthread_mutex_unlock(&gmx);
+    au_note("[%s] %s (%lld bytes)", id, base[0] ? base : "arquivo", rq->clen);
     if (rc) { jerr(c, 409, "Arquivo recebido, mas já havia um deploy em andamento. Clique em Deploy."); return; }
     jok(c);
 }
@@ -2488,6 +2577,11 @@ static void api_db_sql(int c, const Req *rq, const char *me) {
         else {
             sb o = {0}; long t0 = now_ms();
             int rc = db_user_run(&d, sql, strcmp(ro, "0") != 0, &o);
+            char verb[24] = ""; size_t vn = 0; const char *q = sql;
+            while (*q && (isspace((unsigned char)*q) || *q == '(')) q++;
+            while (isalpha((unsigned char)*q) && vn + 1 < sizeof verb) verb[vn++] = toupper((unsigned char)*q++);
+            verb[vn] = 0;
+            au_note("%s [%s]: %s%s (%zu caracteres)", d.name, d.id, verb[0] ? verb : "?", strcmp(ro, "0") ? ", só leitura" : "", strlen(sql));
             if (rc) sql_err(c, rc, &o); else grid_reply(c, o.p ? o.p : (char *)"", pg, NULL, now_ms() - t0);
             free(o.p);
         }
@@ -2686,6 +2780,7 @@ static void api_bk_create(int c, const Req *rq, const char *me) { // POST name, 
     b->pub = !strcmp(pub, "1"); b->created = time(NULL); b->used = 1; rand_hex(b->token, 16);
     char p[PATH_MAX]; bk_path(p, sizeof p, id, ""); mkdirp(p); bk_save(b);
     pthread_mutex_unlock(&gmx);
+    au_note("%s [%s]%s%s", name, id, !strcmp(scope, "shared") ? " compartilhado" : "", !strcmp(pub, "1") ? " público" : "");
     jok(c);
 }
 static void api_bk_update(int c, const Req *rq, const char *me) { // POST id, pub
@@ -2698,6 +2793,7 @@ static void api_bk_update(int c, const Req *rq, const char *me) { // POST id, pu
     Bucket *b = bk_find(id);
     if (b) { if (pub[0]) b->pub = !strcmp(pub, "1"); if (!strcmp(rot, "1")) rand_hex(b->token, 16); bk_save(b); } // rotate=1 invalida o token antigo (apps ligados recebem o novo no próximo início)
     pthread_mutex_unlock(&gmx);
+    au_note("[%s]%s%s", id, pub[0] ? (!strcmp(pub, "1") ? " agora público" : " agora privado") : "", !strcmp(rot, "1") ? " token girado" : "");
     jok(c);
 }
 static void api_bk_delete(int c, const Req *rq, const char *me) { // POST id
@@ -2712,6 +2808,7 @@ static void api_bk_delete(int c, const Req *rq, const char *me) { // POST id
     pthread_mutex_unlock(&gmx);
     char p[PATH_MAX]; bk_path(p, sizeof p, cp.id, ""); rm_rf(p);
     dpath(p, sizeof p, "buckets/%s.conf", cp.id); unlink(p);
+    au_note("%s [%s]", cp.name, cp.id);
     jok(c);
 }
 static void api_bk_upload(int c, const Req *rq, const char *me) { // POST /api/bucket/upload?id=&key=  corpo = o arquivo
@@ -2727,6 +2824,7 @@ static void api_bk_upload(int c, const Req *rq, const char *me) { // POST /api/b
     if (body_to_file(c, rq, tmp)) { jerr(c, 500, "envio interrompido (disco cheio ou conexão perdida)"); return; }
     if (rename(tmp, p)) { unlink(tmp); jerr(c, 409, "Não deu para guardar: já existe uma pasta (ou um arquivo no caminho) com esse nome."); return; }
     bk_rescan(b.id);
+    au_note("[%s] %s (%lld bytes)", b.id, key, rq->clen);
     jok(c);
 }
 static void api_bk_ops(int c, const Req *rq, const char *me, const char *op) { // POST id, key[, to]: rm | mv | mkdir
@@ -2755,6 +2853,7 @@ static void api_bk_ops(int c, const Req *rq, const char *me, const char *op) { /
         if (!bk_parent_inside(b.id, p) || !bk_parent_inside(b.id, p2)) { jerr(c, 400, "Caminho inválido."); return; }
         if (renameat2(AT_FDCWD, p, AT_FDCWD, p2, RENAME_NOREPLACE)) { jerr(c, errno == EEXIST ? 409 : 400, errno == EEXIST ? "Já existe algo com esse nome." : "Não deu para mover para lá."); return; }
     }
+    if (!strcmp(op, "mv")) au_note("[%s] %s -> %s", b.id, key, to); else au_note("[%s] %s", b.id, key);
     jok(c);
 }
 
@@ -2776,7 +2875,7 @@ static void api_webhook_create(int c, const Req *rq, const char *me) { // cria o
     capture(av, &o, cf.p, 30);
     free(cf.p);
     char gm[160] = "", m[220];
-    if (o.p && (strstr(o.p, "\"type\": \"Repository\"") || strstr(o.p, "\"type\":\"Repository\""))) { free(o.p); jok(c); return; }
+    if (o.p && (strstr(o.p, "\"type\": \"Repository\"") || strstr(o.p, "\"type\":\"Repository\""))) { free(o.p); au_note("%s [%s] em %s", cp.name, cp.id, cp.repo); jok(c); return; }
     if (o.p) jfind(o.p, "message", gm, sizeof gm);
     snprintf(m, sizeof m, "GitHub recusou: %s", gm[0] ? gm : "sem resposta");
     free(o.p);
@@ -2824,6 +2923,7 @@ static void api_db_create(int c, const Req *rq, const char *me) {
     snprintf(d->owner, sizeof d->owner, "%s", !strcmp(scope, "shared") ? "shared" : me); snprintf(d->user, sizeof d->user, "%s", id); snprintf(d->pw, sizeof d->pw, "%s", pw);
     d->created = time(NULL); d->used = 1; db_save(d);
     pthread_mutex_unlock(&gmx);
+    au_note("%s (%s) [%s]%s", name, eng, id, !strcmp(scope, "shared") ? " compartilhado" : "");
     jok(c);
 }
 static void api_db_delete(int c, const Req *rq, const char *me) {
@@ -2844,6 +2944,7 @@ static void api_db_delete(int c, const Req *rq, const char *me) {
     free(o.p);
     char p[PATH_MAX]; dpath(p, sizeof p, "dbs/%s.conf", cp.id); unlink(p);
     pthread_mutex_lock(&gmx); if ((d = db_find(id))) d->used = 0; pthread_mutex_unlock(&gmx);
+    au_note("%s (%s) [%s]", cp.name, cp.engine, cp.id);
     jok(c);
 }
 
@@ -2872,6 +2973,7 @@ static void api_domain_add(int c, const Req *rq, const char *me) {
     *d = n; d->used = 1; snprintf(d->owner, sizeof d->owner, "%s", !strcmp(scope, "shared") ? "shared" : me);
     dom_save();
     pthread_mutex_unlock(&gmx);
+    au_note("%s%s", name, !strcmp(scope, "shared") ? " compartilhado" : "");
     jok(c);
 }
 static void api_domain_delete(int c, const Req *rq, const char *me) {
@@ -2883,6 +2985,7 @@ static void api_domain_delete(int c, const Req *rq, const char *me) {
     if (hook_host[0] && dom_for(me, hook_host) == d) { pthread_mutex_unlock(&gmx); jerr(c, 409, "O endereço de webhooks usa esse domínio."); return; }
     d->used = 0; dom_save();
     pthread_mutex_unlock(&gmx);
+    au_note("%s", name);
     jok(c);
 }
 static void api_settings(int c, const Req *rq, const char *me) {
@@ -2902,6 +3005,7 @@ static void api_settings(int c, const Req *rq, const char *me) {
     pthread_mutex_lock(&gmx);
     snprintf(hook_host, sizeof hook_host, "%s", h); tunnel_dirty = 1; settings_save();
     pthread_mutex_unlock(&gmx);
+    au_note("endereço de webhooks: %s", h[0] ? h : "(nenhum)");
     jok(c);
 }
 
@@ -2926,6 +3030,7 @@ static void api_hook(int c, const Req *rq) {
     free(body);
     if (strcmp(rq->event, "push") || strcmp(ref, br) || !ad) { reply(c, 200, "text/plain", "ignorado", 8, NULL); return; }
     pthread_mutex_lock(&gmx); int rc = deploy_start(id, "webhook"); pthread_mutex_unlock(&gmx);
+    if (!rc) audit("github", rq->ip, "deploy", "[%s] push em %s (webhook)", id, ref + 11);
     reply(c, 200, "text/plain", rc ? "ocupado" : "deploy iniciado", rc ? 7 : 15, NULL);
 }
 
@@ -2954,23 +3059,75 @@ static void route(int c, Req *rq) {
     if (!strcmp(p, "/api/db/view")) { api_db_view(c, rq, me); return; }
     if (!strcmp(p, "/api/bucket/list")) { api_bk_list(c, rq, me); return; }
     if (!strcmp(p, "/api/bucket/file")) { api_bk_file(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/app/save")) { api_app_save(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/app/upload")) { api_upload(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/app/delete")) { api_app_delete(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/app/webhook")) { api_webhook_create(c, rq, me); return; }
-    if (post && !strncmp(p, "/api/app/", 9) && (!strcmp(p + 9, "deploy") || !strcmp(p + 9, "start") || !strcmp(p + 9, "stop") || !strcmp(p + 9, "restart"))) { api_app_action(c, rq, me, p + 9); return; }
-    if (post && !strcmp(p, "/api/db/create")) { api_db_create(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/db/delete")) { api_db_delete(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/db/sql")) { api_db_sql(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/bucket/create")) { api_bk_create(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/bucket/update")) { api_bk_update(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/bucket/delete")) { api_bk_delete(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/bucket/upload")) { api_bk_upload(c, rq, me); return; }
-    if (post && !strncmp(p, "/api/bucket/", 12) && (!strcmp(p + 12, "rm") || !strcmp(p + 12, "mv") || !strcmp(p + 12, "mkdir"))) { api_bk_ops(c, rq, me, p + 12); return; }
-    if (post && !strcmp(p, "/api/domain/add")) { api_domain_add(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/domain/delete")) { api_domain_delete(c, rq, me); return; }
-    if (post && !strcmp(p, "/api/settings")) { api_settings(c, rq, me); return; }
-    jerr(c, 404, "rota inexistente");
+    if (!strcmp(p, "/api/audit")) { audit_reply(c, rq, me); return; }
+    // ações que mudam algo: o handler responde e, se deu certo (2xx), fica registrado no log de auditoria
+    static const struct { const char *path, *act; } MUT[] = {
+        {"/api/app/save", "app-salvo"}, {"/api/app/upload", "app-arquivo"}, {"/api/app/delete", "app-apagado"}, {"/api/app/webhook", "webhook-criado"},
+        {"/api/app/deploy", "deploy"}, {"/api/app/start", "app-iniciado"}, {"/api/app/stop", "app-parado"}, {"/api/app/restart", "app-reiniciado"},
+        {"/api/db/create", "banco-criado"}, {"/api/db/delete", "banco-apagado"}, {"/api/db/sql", "sql"},
+        {"/api/bucket/create", "bucket-criado"}, {"/api/bucket/update", "bucket-alterado"}, {"/api/bucket/delete", "bucket-apagado"},
+        {"/api/bucket/upload", "bucket-envio"}, {"/api/bucket/rm", "bucket-exclusao"}, {"/api/bucket/mv", "bucket-movido"}, {"/api/bucket/mkdir", "bucket-pasta"},
+        {"/api/domain/add", "dominio-adicionado"}, {"/api/domain/delete", "dominio-removido"}, {"/api/settings", "configuracoes"}, {NULL, NULL}};
+    const char *act = NULL;
+    for (int i = 0; post && MUT[i].path && !act; i++) if (!strcmp(p, MUT[i].path)) act = MUT[i].act;
+    if (!act) { jerr(c, 404, "rota inexistente"); return; }
+    au_code = 0; au_det[0] = 0;
+    if (!strcmp(p, "/api/app/save")) api_app_save(c, rq, me);
+    else if (!strcmp(p, "/api/app/upload")) api_upload(c, rq, me);
+    else if (!strcmp(p, "/api/app/delete")) api_app_delete(c, rq, me);
+    else if (!strcmp(p, "/api/app/webhook")) api_webhook_create(c, rq, me);
+    else if (!strncmp(p, "/api/app/", 9)) api_app_action(c, rq, me, p + 9);
+    else if (!strcmp(p, "/api/db/create")) api_db_create(c, rq, me);
+    else if (!strcmp(p, "/api/db/delete")) api_db_delete(c, rq, me);
+    else if (!strcmp(p, "/api/db/sql")) api_db_sql(c, rq, me);
+    else if (!strcmp(p, "/api/bucket/create")) api_bk_create(c, rq, me);
+    else if (!strcmp(p, "/api/bucket/update")) api_bk_update(c, rq, me);
+    else if (!strcmp(p, "/api/bucket/delete")) api_bk_delete(c, rq, me);
+    else if (!strcmp(p, "/api/bucket/upload")) api_bk_upload(c, rq, me);
+    else if (!strncmp(p, "/api/bucket/", 12)) api_bk_ops(c, rq, me, p + 12);
+    else if (!strcmp(p, "/api/domain/add")) api_domain_add(c, rq, me);
+    else if (!strcmp(p, "/api/domain/delete")) api_domain_delete(c, rq, me);
+    else api_settings(c, rq, me);
+    // arquivos que um app mexe no próprio bucket (token BUCKET_TOKEN) não entram: seriam milhares de linhas sem valor
+    if (au_code >= 200 && au_code < 300 && !scope_bk[0]) {
+        char who[48]; snprintf(who, sizeof who, "%s%s", me, rq->authz[0] ? " (API)" : "");
+        char idq[48] = ""; fget(rq->query, "id", idq, sizeof idq);
+        audit(who, rq->ip, act, "%s", au_det[0] ? au_det : idq);
+    }
+}
+
+/* Interpreta o cabeçalho já recebido (buf termina em "\r\n\r\n", he aponta para ele). rq->ip e rq->loop vêm da conexão.
+   Separado da rede para o fuzzer (fuzz/). */
+static int parse_head(char *buf, char *he, size_t len, Req *rq) {
+    rq->extra = he + 4; rq->extra_len = buf + len - (he + 4);
+    *he = 0;
+    char target[2600];
+    if (sscanf(buf, "%7s %2599s", rq->method, target) != 2) return -1;
+    char *qm = strchr(target, '?');
+    if (qm) { *qm++ = 0; snprintf(rq->query, sizeof rq->query, "%s", qm); }
+    udec(rq->path, target, strlen(target), sizeof rq->path);
+    int cl_seen = 0;
+    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l, "\r\n")) { // l já passou do \r\n anterior: buscar de l (l + 2 pulava o fim numa linha de 1 caractere)
+        l += 2;
+        const char *v;
+#define HDR(name, dst) if (!strncasecmp(l, name ":", sizeof name)) { v = l + sizeof name; while (*v == ' ') v++; snprintf(dst, sizeof dst, "%.*s", (int)strcspn(v, "\r\n"), v); }
+        HDR("cookie", rq->cookie) else HDR("x-requested-with", rq->xhr) else HDR("x-hub-signature-256", rq->sig) else HDR("x-github-event", rq->event) else HDR("authorization", rq->authz) else HDR("range", rq->range)
+        else if (!strncasecmp(l, "cf-connecting-ip:", 17) || !strncasecmp(l, "cf-ray:", 7)) {
+            rq->public = 1;
+            if (rq->loop && !strncasecmp(l, "cf-connecting-ip:", 17)) { const char *v = l + 17 + strspn(l + 17, " "); size_t n = strspn(v, "0123456789abcdefABCDEF:."); if (n && n < sizeof rq->ip) snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v); }
+        }
+        else if (cfg.behind_proxy && rq->loop && !strncasecmp(l, "x-forwarded-for:", 16)) { // atrás do proxy reverso local: o último endereço é o que ele viu
+            size_t ll = strcspn(l, "\r\n"); const char *e = l + ll, *v = memrchr(l + 16, ',', ll - 16);
+            v = v ? v + 1 : l + 16; while (v < e && *v == ' ') v++;
+            size_t n = strspn(v, "0123456789abcdefABCDEF:.");
+            if (n && n < sizeof rq->ip && v + n <= e) snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v);
+        }
+        else if (!cfg.behind_proxy && (!strncasecmp(l, "x-forwarded-for:", 16) || !strncasecmp(l, "forwarded:", 10) || !strncasecmp(l, "x-real-ip:", 10) || !strncasecmp(l, "x-forwarded-host:", 17))) rq->public = 1;
+        else if (!strncasecmp(l, "content-length:", 15)) { long long v = atoll(l + 15); if (cl_seen && v != rq->clen) rq->chunked = 1; /* duplicado e divergente: inválido */ rq->clen = v; cl_seen = 1; }
+        else if (!strncasecmp(l, "transfer-encoding:", 18)) rq->chunked = 1; // corpo em pedaços não é suportado: nunca tratar como corpo vazio
+    }
+    if (rq->chunked) rq->clen = -1;
+    return 0;
 }
 
 static int nconn;
@@ -2990,25 +3147,9 @@ static void *conn_thread(void *arg) {
     }
     tv.tv_sec = 60; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     Req rq = {0};
-    rq.extra = he + 4; rq.extra_len = buf + len - (he + 4);
-    *he = 0;
-    char target[2600];
-    if (sscanf(buf, "%7s %2599s", rq.method, target) != 2) goto done;
-    char *qm = strchr(target, '?');
-    if (qm) { *qm++ = 0; snprintf(rq.query, sizeof rq.query, "%s", qm); }
-    udec(rq.path, target, strlen(target), sizeof rq.path);
-    int cl_seen = 0;
-    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
-        l += 2;
-        const char *v;
-#define HDR(name, dst) if (!strncasecmp(l, name ":", sizeof name)) { v = l + sizeof name; while (*v == ' ') v++; snprintf(dst, sizeof dst, "%.*s", (int)strcspn(v, "\r\n"), v); }
-        HDR("cookie", rq.cookie) else HDR("x-requested-with", rq.xhr) else HDR("x-hub-signature-256", rq.sig) else HDR("x-github-event", rq.event) else HDR("authorization", rq.authz) else HDR("range", rq.range)
-        else if (!strncasecmp(l, "cf-connecting-ip:", 17) || !strncasecmp(l, "cf-ray:", 7)) rq.public = 1;
-        else if (!cfg.behind_proxy && (!strncasecmp(l, "x-forwarded-for:", 16) || !strncasecmp(l, "forwarded:", 10) || !strncasecmp(l, "x-real-ip:", 10) || !strncasecmp(l, "x-forwarded-host:", 17))) rq.public = 1;
-        else if (!strncasecmp(l, "content-length:", 15)) { long long v = atoll(l + 15); if (cl_seen && v != rq.clen) rq.chunked = 1; /* duplicado e divergente: inválido */ rq.clen = v; cl_seen = 1; }
-        else if (!strncasecmp(l, "transfer-encoding:", 18)) rq.chunked = 1; // corpo em pedaços não é suportado: nunca tratar como corpo vazio
-    }
-    if (rq.chunked) rq.clen = -1;
+    struct sockaddr_in pa; socklen_t pl = sizeof pa;
+    if (!getpeername(c, (struct sockaddr *)&pa, &pl)) { inet_ntop(AF_INET, &pa.sin_addr, rq.ip, sizeof rq.ip); rq.loop = (ntohl(pa.sin_addr.s_addr) >> 24) == 127; }
+    if (parse_head(buf, he, len, &rq)) goto done;
     route(c, &rq);
 done:
     close(c);
@@ -3018,6 +3159,7 @@ done:
 
 static void on_sig(int s) { (void)s; quit = 1; }
 
+#ifndef HOSTING_NO_MAIN // o fuzzer (fuzz/) inclui este arquivo e traz o próprio main
 int main(int argc, char **argv) {
     cfg_load(argc > 2 && !strcmp(argv[1], "-c") ? argv[2] : "hosting.conf");
     umask(077); // tudo o que o hosting cria é só do dono (tokens, logs, estatísticas, código dos apps)
@@ -3075,3 +3217,4 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 20; i++) sleep(1); // o supervisor encerra o processo (exit) depois de derrubar os apps; isto é só o limite
     return 0;
 }
+#endif

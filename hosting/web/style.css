@@ -378,3 +378,9 @@ dialog { max-width: calc(100vw - 16px); }
 .pv-body img, .pv-body video { max-width: 100%; max-height: 72dvh; border-radius: 10px; }
 .pv-body audio { width: min(100%, 420px); }
 @media (max-width: 860px) { .pv-body { padding: 0 14px 18px; } .bk-up progress { width: 90px; } }
+
+/* ---------- atividade ---------- */
+.search { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line2); background: var(--s2); color: var(--t3); }
+.search:focus-within { border-color: var(--t2); }
+.search input { width: 180px; border: 0; background: none; outline: none; color: var(--t1); font: inherit; }
+#v-atividade .notes { color: var(--t2); }

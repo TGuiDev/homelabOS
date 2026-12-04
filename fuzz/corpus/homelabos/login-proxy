@@ -1,0 +1,7 @@
+POST /api/login HTTP/1.1
+X-Forwarded-For: 1.2.3.4, 203.0.113.7
+X-Forwarded-Proto: https
+X-Requested-With: homelabos
+Content-Length: 50
+
+{"user":"ana","password":"x","otp":"123456"}

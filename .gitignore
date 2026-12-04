@@ -6,3 +6,21 @@ hosting.conf
 /data/
 *.bak*
 .t.*/
+/fuzz/fuzz_homelabos
+/fuzz/fuzz_hosting
+/fuzz/check_homelabos
+/fuzz/check_hosting
+/fuzz/print_unpacker
+/fuzz/out/
+/fuzz/unpack.py
+crash-*
+
+# fuzzing
+/fuzz/fuzz_homelabos
+/fuzz/fuzz_hosting
+/fuzz/check_homelabos
+/fuzz/check_hosting
+/fuzz/print_unpacker
+/fuzz/out/
+/fuzz/unpack.py
+crash-*

@@ -1,4 +1,8 @@
 CFLAGS ?= -O2 -Wall -Wextra -Wno-format-truncation -pthread
+FUZZ_CC ?= clang
+FUZZ_SECONDS ?= 60
+FUZZ_FLAGS = -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -pthread -w
+SAN_FLAGS = -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -pthread -w -DFUZZ_STANDALONE
 
 all: homelabos/homelabos hosting/hosting
 
@@ -8,11 +12,31 @@ homelabos/homelabos: homelabos/server.c
 hosting/hosting: hosting/hosting.c
 	$(CC) $(CFLAGS) -o $@ $<
 
-test: all
+test: all fuzz-check
 	cd homelabos && ./test.sh
 	cd hosting && ./test.sh
 
-clean:
-	rm -f homelabos/homelabos hosting/hosting
+# fuzzing com libFuzzer (precisa de clang + compiler-rt; Debian/Ubuntu: apt install clang libclang-rt-dev)
+fuzz: fuzz/fuzz_homelabos fuzz/fuzz_hosting fuzz/print_unpacker
+fuzz/fuzz_homelabos: fuzz/fuzz_homelabos.c homelabos/server.c
+	$(FUZZ_CC) $(FUZZ_FLAGS) -o $@ $<
+fuzz/fuzz_hosting: fuzz/fuzz_hosting.c hosting/hosting.c
+	$(FUZZ_CC) $(FUZZ_FLAGS) -o $@ $<
+fuzz/print_unpacker: fuzz/print_unpacker.c hosting/hosting.c
+	$(CC) -pthread -w -o $@ $<
+fuzz-run: fuzz
+	./fuzz/run.sh $(FUZZ_SECONDS)
 
-.PHONY: all test clean
+# regressão rápida sem clang: o corpus (com os achados antigos) em gcc + AddressSanitizer, e 10 s do fuzzer do extrator
+fuzz-check: fuzz/print_unpacker
+	$(CC) $(SAN_FLAGS) -o fuzz/check_homelabos fuzz/fuzz_homelabos.c
+	$(CC) $(SAN_FLAGS) -o fuzz/check_hosting fuzz/fuzz_hosting.c
+	./fuzz/check_homelabos fuzz/corpus/homelabos
+	./fuzz/check_hosting fuzz/corpus/hosting
+	./fuzz/print_unpacker > fuzz/unpack.py && python3 -I fuzz/fuzz_unpack.py fuzz/unpack.py 10 1; s=$$?; rm -f fuzz/unpack.py; exit $$s
+
+clean:
+	rm -f homelabos/homelabos hosting/hosting fuzz/fuzz_homelabos fuzz/fuzz_hosting fuzz/check_homelabos fuzz/check_hosting fuzz/print_unpacker
+	rm -rf fuzz/out
+
+.PHONY: all test fuzz fuzz-run fuzz-check clean

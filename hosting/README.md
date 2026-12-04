@@ -18,6 +18,7 @@ visitante ──▶ cloudflared (túnel "hosting") ──▶ proxy contador :<po
 ## Login, papéis e quem pode rodar comandos
 - **Login**: o do homelabOS. A Hospedagem pergunta às portas de `dash_ports` quem é o dono do cookie `hl` e qual o papel (`admin` ou `gestor`). Não há contas próprias.
 - **Token de API** (`data/api_token`, 0600): `Authorization: Bearer <token>` age como o administrador (`admin=` do `hosting.conf`, igual ao `admin=` do `homelab.conf`). Só vale na porta do painel; pelo túnel público só entra `/hook/`.
+- **HTTPS**: com `behind_proxy=1` atrás de Caddy ou Tailscale Serve o cookie ganha `Secure` e o IP do cliente vem do proxy. Veja [`../docs/HTTPS.md`](../docs/HTTPS.md) e `deploy/https.sh`. O segundo fator (TOTP) é o do login do homelabOS.
 - **Privado x compartilhado**: cada app, banco e domínio é "só meu" ou "de todos". Um app compartilhado só liga banco e domínio compartilhados.
 - **Comandos no servidor**: build e início "direto no servidor" só para o administrador e para quem estiver em `native_users=`. Os demais ficam só com container (Dockerfile); o painel e o servidor impõem isso.
 - **Sandbox** (`sandbox=1`, padrão): apps nativos e seus builds rodam com Landlock: sistema só leitura, `HOME` próprio, escrita só na pasta do app e em `/tmp`, `no_new_privs`. `data/`, `~/.cloudflared`, `~/.ssh` e `sudo` ficam inacessíveis. Veja os limites em [`../SECURITY.md`](../SECURITY.md).
@@ -91,6 +92,10 @@ Em **Bancos → Explorar**: lista de tabelas (com linhas estimadas), **Dados** (
 ## Histórico de deploys
 A seção **Deploys** reúne, de todas as aplicações que você vê, cada deploy (manual, webhook, verificação ou envio de arquivo) com resultado, commit, duração e quando, mais os que estão em andamento. Clique numa linha para ler o **log daquele deploy**: o `deploy.log` é sobrescrito a cada build, então uma cópia de cada um fica em `apps/<id>/deploys/<instante>.log` (os **30** mais recentes por app; o `history.tsv` não é podado).
 API: `GET /api/deploys?app=&limit=`, `GET /api/deploy/log?id=&ts=`.
+
+## Atividade (log de auditoria)
+A seção **Atividade** mostra quem fez o quê e quando: deploys (inclusive os do GitHub, por webhook ou verificação), criação e exclusão de apps, bancos, buckets e domínios, consultas SQL (só o verbo e o tamanho, nunca o texto), webhooks e configurações. Ações pelo token de API aparecem como `<admin> (API)`. O administrador vê tudo; os demais, só o que eles mesmos fizeram. Fica em `data/audit.log` (0600, guarda uma geração ao passar de 1 MB). O log do homelabOS (logins, códigos de dois fatores errados, desligar/reiniciar, arquivos) é separado e aparece no painel dele.
+API: `GET /api/audit?n=`.
 
 ## Buckets (arquivos e imagens)
 A seção **Arquivos** guarda arquivos de qualquer tipo em buckets (`data/buckets/<id>/`), privados ou compartilhados como o resto: pastas, envio de vários arquivos ou de uma pasta inteira (arrastar e soltar), miniaturas de imagem, visualização de imagem/vídeo/áudio/PDF/texto, renomear/mover, baixar e apagar. Até 2 GB por arquivo.

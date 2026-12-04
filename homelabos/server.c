@@ -1366,7 +1366,7 @@ static int parse_head(char *buf, char *he, size_t len, Req *rq, int loop) {
     char *qm = strchr(target, '?');
     if (qm) { *qm++ = 0; snprintf(rq->query, sizeof rq->query, "%s", qm); }
     urldecode(rq->path, target, sizeof rq->path);
-    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
+    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l, "\r\n")) { // l já passou do \r\n anterior: buscar de l (l + 2 pulava o fim numa linha de 1 caractere)
         l += 2;
         if (loop && !strncasecmp(l, "cf-connecting-ip:", 17)) {
             const char *v = l + 17; while (*v == ' ') v++;
