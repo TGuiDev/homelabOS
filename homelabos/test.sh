@@ -92,6 +92,52 @@ check "10 códigos errados (de IPs diferentes) queimam o convite; com 4 ele aind
 check "o administrador não é afetado pelo convite do gestor (IP diferente: o limitador é por IP)" '[ "$(curl -s -o /dev/null -w %{http_code} -H "Cf-Connecting-Ip: 9.9.9.9" "${H[@]}" --data "{\"user\":\"ana\",\"password\":\"senha-do-admin\"}" $BASE/api/login)" = 200 ]'
 rm -f "$T/data/beto.invite"; mv "$T/data/beto.pw.old" "$T/data/beto.pw" 2>/dev/null; printf 'senha-do-beto\n' | "$T/homelabos" -c "$T/homelab.conf" --manager-password 2>/dev/null
 
+# 2FA (TOTP): códigos calculados pelo hmac do Python, independente da implementação em C
+totp() { python3 -c 'import sys,hmac,hashlib,base64,struct,time
+k=base64.b32decode(sys.argv[1]+"="*(-len(sys.argv[1])%8)); s=int(time.time())//30+int(sys.argv[2])
+h=hmac.new(k,struct.pack(">Q",s),hashlib.sha1).digest(); o=h[19]&15
+print("%06d"%((struct.unpack(">I",h[o:o+4])[0]&0x7fffffff)%1000000))' "$1" "$2"; }
+post() { curl -s -m 20 -b "$T/ck.$1" -H "Cf-Connecting-Ip: 10.7.0.1" "${H[@]}" --data "$3" "$BASE$2"; }        # post USER PATH JSON
+pcode() { curl -s -m 20 -o /dev/null -w "%{http_code}" -b "$T/ck.$1" -H "Cf-Connecting-Ip: 10.7.0.1" "${H[@]}" --data "$3" "$BASE$2"; }
+LOGIN2() { curl -s -m 20 -c "$T/ck.l2" -o "$T/l2.out" -w "%{http_code}" -H "Cf-Connecting-Ip: 10.9.$4.1" "${H[@]}" --data "{\"user\":\"$1\",\"password\":\"$2\",\"otp\":\"$3\"}" $BASE/api/login; }
+check "2FA: começar exige a senha da conta" '[ "$(pcode ana /api/2fa/begin "{\"password\":\"errada\"}")" = 403 ] && ! get ana /api/me | grep -q "\"totp\":1"'
+SEC=$(post ana /api/2fa/begin '{"password":"senha-do-admin"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["secret"])')
+check "2FA: begin devolve segredo base32 de 160 bits e URI otpauth" '[ ${#SEC} = 32 ] && post ana /api/2fa/begin "{\"password\":\"senha-do-admin\"}" | grep -q "otpauth://totp/homelabOS:ana?secret="'
+SEC=$(post ana /api/2fa/begin '{"password":"senha-do-admin"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["secret"])')
+check "2FA: código errado não ativa" '[ "$(pcode ana /api/2fa/enable "{\"code\":\"000000\"}")" = 400 ] && [ ! -e "$T/data/ana.totp" ]'
+check "2FA: código certo ativa (arquivo 0600) e /api/me mostra" '[ "$(pcode ana /api/2fa/enable "{\"code\":\"$(totp $SEC -1)\"}")" = 200 ] && [ "$(stat -c %a "$T/data/ana.totp")" = 600 ] && get ana /api/me | grep -q "\"totp\":1"'
+check "2FA: senha certa sem código => 401 pedindo o código, sem cookie de sessão" 'R=$(curl -s -D - -H "Cf-Connecting-Ip: 10.9.1.1" "${H[@]}" --data "{\"user\":\"ana\",\"password\":\"senha-do-admin\"}" $BASE/api/login); echo "$R" | head -1 | grep -q " 401" && echo "$R" | grep -q "\"otp\":1" && ! echo "$R" | grep -qi "^set-cookie"'
+check "2FA: código errado => 401" '[ "$(LOGIN2 ana senha-do-admin 123456 2)" = 401 ]'
+check "2FA: senha errada com código certo => 401" '[ "$(LOGIN2 ana errada "$(totp $SEC 0)" 3)" = 401 ]'
+check "2FA: senha + código certo => entra" '[ "$(LOGIN2 ana senha-do-admin "$(totp $SEC 0)" 4)" = 200 ] && get l2 /api/me | grep -q "\"role\":\"admin\""'
+check "2FA: o mesmo código não vale duas vezes (nem um anterior a ele)" '[ "$(LOGIN2 ana senha-do-admin "$(totp $SEC 0)" 5)" = 401 ] && [ "$(LOGIN2 ana senha-do-admin "$(totp $SEC -1)" 6)" = 401 ]'
+check "2FA: código com 2 passos de diferença (60 s) não vale" '[ "$(LOGIN2 ana senha-do-admin "$(totp $SEC 2)" 7)" = 401 ]'
+check "2FA: desligar exige senha e código" '[ "$(pcode ana /api/2fa/disable "{\"password\":\"errada\",\"code\":\"$(totp $SEC 1)\"}")" = 403 ] && [ "$(pcode ana /api/2fa/disable "{\"password\":\"senha-do-admin\",\"code\":\"111111\"}")" = 403 ] && [ -e "$T/data/ana.totp" ]'
+check "2FA: o gestor continua só com senha (2FA é por conta)" '[ "$(login beto senha-do-beto)" = 200 ]'
+check "2FA: --2fa-off no terminal do servidor desliga (recuperação)" '"$T/homelabos" -c "$T/homelab.conf" --2fa-off ana 2>/dev/null && [ ! -e "$T/data/ana.totp" ] && [ "$(login ana senha-do-admin)" = 200 ]'
+SEC=$(post ana /api/2fa/begin '{"password":"senha-do-admin"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)["secret"])')
+post ana /api/2fa/enable "{\"code\":\"$(totp $SEC -1)\"}" >/dev/null
+check "2FA: desligar com senha + código válido funciona" '[ "$(pcode ana /api/2fa/disable "{\"password\":\"senha-do-admin\",\"code\":\"$(totp $SEC 0)\"}")" = 200 ] && [ ! -e "$T/data/ana.totp" ]'
+check "2FA: com a ativação parada no meio (sem enable), o login segue só com senha" 'post ana /api/2fa/begin "{\"password\":\"senha-do-admin\"}" >/dev/null; [ "$(login ana senha-do-admin)" = 200 ]'
+
+# auditoria
+check "auditoria: arquivo 0600 com login, falha de login, 2FA, upload e convite" '[ "$(stat -c %a "$T/data/audit.log")" = 600 ] && for a in login login-falhou 2fa-ligado 2fa-desligado arquivo-enviado convite-armado primeiro-acesso; do grep -q "	$a	" "$T/data/audit.log" || { echo "falta $a"; exit 1; }; done'
+check "auditoria: /api/audit (admin) devolve JSON, mais recente primeiro" 'get ana "/api/audit?n=5" | python3 -c "import sys,json; e=json.load(sys.stdin)[\"entries\"]; assert len(e)==5 and e[0][\"ts\"]>=e[-1][\"ts\"] and all(k in e[0] for k in (\"user\",\"ip\",\"action\",\"detail\"))"'
+check "auditoria: gestor não lê o log" '[ "$(code beto /api/audit)" = 403 ]'
+check "auditoria: tab e quebra de linha no nome não quebram o formato" 'curl -s -o /dev/null -H "Cf-Connecting-Ip: 10.8.0.1" "${H[@]}" --data "{\"user\":\"x\\tfalso\\nlinha\",\"password\":\"y\"}" $BASE/api/login; awk -F"\t" "NF!=5{bad=1} END{exit bad}" "$T/data/audit.log"'
+check "auditoria: senha nunca vai para o log" '! grep -q "senha-do-admin\|senha-do-beto" "$T/data/audit.log"'
+check "auditoria: exclusão e renomeação de arquivo registradas com o caminho" 'code ana "/api/fs/rename?path=/docs/novo.txt&name=renomeado.txt" -X POST "${H[@]}" >/dev/null; code ana "/api/fs/delete?path=/docs/renomeado.txt" -X POST "${H[@]}" >/dev/null; grep -q "arquivo-renomeado	/docs/novo.txt -> renomeado.txt" "$T/data/audit.log" && grep -q "arquivo-excluido	/docs/renomeado.txt" "$T/data/audit.log"'
+
+# proxy reverso (HTTPS na frente): cookie Secure e IP real
+check "sem trust_proxy, X-Forwarded-For é ignorado (o IP é o da conexão)" 'curl -s -o /dev/null -H "X-Forwarded-For: 6.6.6.6" "${H[@]}" --data "{\"user\":\"proxyteste1\",\"password\":\"y\"}" $BASE/api/login; grep "proxyteste1" "$T/data/audit.log" | grep -q "	127.0.0.1	"'
+check "X-Forwarded-Proto: https vindo do loopback => cookie Secure" 'curl -s -D - -o /dev/null -H "X-Forwarded-Proto: https" "${H[@]}" --data "{\"user\":\"beto\",\"password\":\"senha-do-beto\"}" $BASE/api/login | grep -qi "^set-cookie: hl=.*; Secure"'
+kill $SRV; sleep 1
+printf 'secure_cookie=1\ntrust_proxy=1\n' >> "$T/homelab.conf"
+srv err3.log
+check "trust_proxy=1: o IP é o ÚLTIMO do X-Forwarded-For (o que o proxy viu), não o que o cliente inventou" 'curl -s -o /dev/null -H "X-Forwarded-For: 6.6.6.6, 203.0.113.7" "${H[@]}" --data "{\"user\":\"proxyteste2\",\"password\":\"y\"}" $BASE/api/login; grep "proxyteste2" "$T/data/audit.log" | grep -q "	203.0.113.7	"'
+check "trust_proxy=1: lixo no X-Forwarded-For não vira IP" 'curl -s -o /dev/null -H "X-Forwarded-For: <script>" "${H[@]}" --data "{\"user\":\"proxyteste3\",\"password\":\"y\"}" $BASE/api/login; grep "proxyteste3" "$T/data/audit.log" | grep -q "	127.0.0.1	"'
+check "secure_cookie=1: cookie sempre Secure" 'curl -s -D - -o /dev/null "${H[@]}" --data "{\"user\":\"beto\",\"password\":\"senha-do-beto\"}" $BASE/api/login | grep -qi "^set-cookie: hl=.*; Secure"'
+
 # formato antigo (30000 rodadas de sha256) continua valendo até a senha ser trocada
 OLD=$(python3 - <<'PY'
 import hashlib

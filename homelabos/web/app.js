@@ -380,13 +380,20 @@ function loginMode(setup) { // "primeiro acesso": só aparece quando o administr
   $("#login-pw").autocomplete = setup ? "new-password" : "current-password";
   $("#login-pw2w").hidden = $("#login-codew").hidden = !setup; $("#login-pw2").required = $("#login-code").required = setup;
   $("#login-btn").textContent = setup ? "Definir senha e entrar" : "Entrar";
+  otpMode(false);
+}
+function otpMode(on) { // senha certa numa conta com 2FA: pede o código do app
+  $("#login-otpw").hidden = !on; $("#login-otp").required = on;
+  if (!setupMode) $("#login-p").textContent = on ? "Senha conferida. Agora o código de 6 dígitos do seu app autenticador." : "Entre com seu usuário e senha.";
+  if (!on) $("#login-otp").value = "";
 }
 function showLogin() {
   $("#app").hidden = true; $("#login").hidden = false; document.body.removeAttribute("data-role");
   loginMode(false); $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = "";
+
   ($("#login-user").value ? $("#login-pw") : $("#login-user")).focus();
 }
-$("#login-user").addEventListener("input", () => { if (setupMode) loginMode(false); });
+$("#login-user").addEventListener("input", () => { if (setupMode || !$("#login-otpw").hidden) loginMode(false); });
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const err = $("#login-err"); err.textContent = "";
@@ -396,11 +403,18 @@ $("#login-form").addEventListener("submit", async (e) => {
     if (pw !== $("#login-pw2").value) { err.textContent = "As senhas não são iguais."; $("#login-pw2").select(); return; }
   }
   try {
-    const body = setupMode ? { user, password: pw, code: $("#login-code").value.trim() } : { user, password: pw };
+    const otp = $("#login-otp").value.replace(/\s/g, "");
+    const body = setupMode ? { user, password: pw, code: $("#login-code").value.trim() } : { user, password: pw, otp };
     const r = await api(setupMode ? "/api/setup" : "/api/login", { method: "POST", body: JSON.stringify(body) });
     if (r.status === 409 && !setupMode && (await r.clone().json()).setup) { loginMode(true); $("#login-pw").value = ""; $("#login-pw").focus(); return; }
-    if (!r.ok) { err.textContent = await errMsg(r); if (!setupMode) $("#login-pw").select(); return; }
-    $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = ""; boot();
+    if (!r.ok) {
+      let j = {}; try { j = await r.json(); } catch {}
+      err.textContent = j.error || "erro inesperado";
+      if (j.otp && !setupMode) { const first = $("#login-otpw").hidden; otpMode(true); if (first) err.textContent = ""; $("#login-otp").value = ""; $("#login-otp").focus(); return; }
+      if (!setupMode) $("#login-pw").select();
+      return;
+    }
+    $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = ""; otpMode(false); boot();
   } catch { err.textContent = "Não foi possível falar com o servidor."; }
 });
 $("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); location.reload(); });
@@ -418,11 +432,11 @@ for (const [id, op, t] of [["#pw-reboot", "reboot", { title: "Reiniciar o servid
 }
 
 /* ---------- rotas ---------- */
-const TITLES = { geral: "Visão geral", energia: "Energia", sistema: "Sistema", arquivos: "Arquivos", atalhos: "Atalhos" };
+const TITLES = { geral: "Visão geral", energia: "Energia", sistema: "Sistema", arquivos: "Arquivos", atalhos: "Atalhos", atividade: "Atividade" };
 const seen = new Set();
 function route() {
   let v = TITLES[location.hash.slice(1)] ? location.hash.slice(1) : "geral";
-  if (ME.role !== "admin" && v === "arquivos") { v = "geral"; history.replaceState(null, "", "#geral"); }
+  if (ME.role !== "admin" && (v === "arquivos" || v === "atividade")) { v = "geral"; history.replaceState(null, "", "#geral"); }
   $$(".view").forEach((s) => { s.hidden = s.id !== "v-" + v; });
   $$("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.v === v));
   $("#title").textContent = TITLES[v]; document.title = `${TITLES[v]} · homelabOS`;
@@ -435,6 +449,7 @@ function route() {
   if (v === "arquivos") loadDir(cwd);
   if (v === "energia") loadHistory().catch(() => {});
   if (v === "atalhos") renderApps();
+  if (v === "atividade") loadAudit();
   if (S) render(S);
   scrollTo(0, 0);
 }
@@ -697,6 +712,73 @@ async function openWake(a) {
 }
 addEventListener("pageshow", () => { waking++; $("#wake").hidden = true; });
 
+/* ---------- verificação em duas etapas (TOTP) ---------- */
+function renderTfa() {
+  const on = !!ME.totp, tag = $("#tfa-tag");
+  tag.textContent = on ? "2FA ligado" : "Só senha"; tag.classList.toggle("on", on);
+  $("#tfa-btn").textContent = on ? "Desligar verificação em duas etapas" : "Ligar verificação em duas etapas";
+  $("#tfa-note").textContent = on ? "Cada entrada pede a senha e um código do seu app autenticador. Perdeu o celular? No terminal do servidor: homelabos -c homelab.conf --2fa-off " + ME.user
+    : "Além da senha, pede um código de 6 dígitos de um app autenticador (Google Authenticator, Aegis, 1Password, Bitwarden…).";
+}
+function tfaDialog() {
+  const d = $("#dlg-2fa"), f = $("#tfa-form"), pw = $("#tfa-pw"), cd = $("#tfa-c"), err = $("#tfa-e");
+  const off = !!ME.totp;
+  let step = off ? "disable" : "begin";
+  const show = () => {
+    err.textContent = "";
+    $("#tfa-pww").hidden = step === "enable"; $("#tfa-cw").hidden = step === "begin"; $("#tfa-sec").hidden = step !== "enable";
+    $("#tfa-t").textContent = off ? "Desligar a verificação em duas etapas" : "Ligar a verificação em duas etapas";
+    $("#tfa-p").textContent = step === "begin" ? "Confirme sua senha para gerar a chave."
+      : step === "enable" ? "No app autenticador, adicione uma conta com esta chave (ou toque em “Abrir no app” no celular). Depois digite o código que aparecer."
+      : "Digite sua senha e um código atual do app.";
+    $("#tfa-ok").textContent = step === "begin" ? "Gerar chave" : step === "enable" ? "Ativar" : "Desligar";
+    $("#tfa-ok").className = "btn " + (step === "disable" ? "danger" : "primary");
+    (step === "enable" ? cd : pw).focus();
+  };
+  pw.value = cd.value = "";
+  f.onsubmit = async (e) => {
+    if (e.submitter && e.submitter.value !== "ok") return;
+    e.preventDefault();
+    const body = { password: pw.value, code: cd.value.replace(/\s/g, "") };
+    try {
+      const r = await api(`/api/2fa/${step}`, { method: "POST", body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { err.textContent = j.error || "erro inesperado"; if (r.status === 410) { step = "begin"; show(); } return; }
+      if (step === "begin") {
+        $("#tfa-code").textContent = j.secret.replace(/(.{4})/g, "$1 ").trim();
+        $("#tfa-open").href = j.uri; $("#tfa-copy").onclick = () => navigator.clipboard.writeText(j.secret).then(() => toast("Chave copiada"), () => toast("Selecione e copie a chave"));
+        pw.value = ""; step = "enable"; show(); return;
+      }
+      d.close();
+      ME.totp = step === "enable" ? 1 : 0; renderTfa();
+      toast(ME.totp ? "Verificação em duas etapas ligada" : "Verificação em duas etapas desligada");
+    } catch { err.textContent = "Não foi possível falar com o servidor."; }
+  };
+  d.showModal(); show();
+}
+$("#tfa-btn").addEventListener("click", tfaDialog);
+
+/* ---------- atividade (log de auditoria; só o administrador) ---------- */
+const AU_NAMES = { login: "Entrou", "login-falhou": "Falha ao entrar", logout: "Saiu", "primeiro-acesso": "Primeiro acesso", "convite-falhou": "Código de convite errado",
+  "convite-armado": "Convite aberto", "senha-gestor": "Senha do gestor trocada", "2fa-ligado": "2FA ligado", "2fa-desligado": "2FA desligado", "2fa-falhou": "Falha no 2FA",
+  poweroff: "Desligou o servidor", reboot: "Reiniciou o servidor", tarifa: "Tarifa alterada", atalhos: "Atalhos alterados", "arquivo-enviado": "Arquivo enviado",
+  "arquivo-renomeado": "Renomeou", "arquivo-excluido": "Excluiu", "pasta-criada": "Pasta criada" };
+let audit = [];
+async function loadAudit() {
+  try { audit = (await (await api("/api/audit?n=500")).json()).entries || []; } catch { audit = []; }
+  renderAudit();
+}
+function renderAudit() {
+  const q = $("#au-filter").value.trim().toLowerCase(), box = $("#au-list");
+  const rows = audit.filter((e) => !q || [e.user, e.ip, e.action, AU_NAMES[e.action] || "", e.detail].join(" ").toLowerCase().includes(q));
+  box.replaceChildren(...(rows.length ? rows.map((e) => h("div", { class: "au-row" + (/falhou/.test(e.action) ? " bad" : ""), role: "listitem" },
+    h("span", { class: "t" }, fDate(e.ts)), h("span", {}, e.user), h("span", { class: "a" }, AU_NAMES[e.action] || e.action),
+    h("span", { class: "hide-s" }, e.detail), h("span", { class: "ip hide-s" }, e.ip)))
+    : [h("div", { class: "empty" }, h("b", {}, q ? "Nada com esse filtro" : "Nenhuma atividade ainda"), q ? "" : "Entradas, arquivos e mudanças no painel aparecem aqui.")]));
+}
+$("#au-filter").addEventListener("input", renderAudit);
+$("#au-reload").addEventListener("click", loadAudit);
+
 /* ---------- início ---------- */
 function tick() { $("#clock").textContent = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }); }
 setInterval(tick, 10000); tick();
@@ -707,6 +789,7 @@ async function boot() {
   document.body.dataset.role = ME.role;
   $("#side-user").textContent = `${ME.user} · ${ME.role === "admin" ? "Administrador" : "Gestão do servidor"}`;
   $$("[data-price]").forEach((i) => { i.readOnly = ME.role !== "admin"; });
+  renderTfa();
   $("#login").hidden = true; $("#app").hidden = false;
   if (booted) { connect(); route(); return; }
   booted = true;

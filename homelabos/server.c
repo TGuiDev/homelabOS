@@ -32,7 +32,7 @@
 
 /* ---------- config ---------- */
 static struct {
-    int port;
+    int port, secure_cookie, trust_proxy; // secure_cookie: cookie só por HTTPS; trust_proxy: proxy reverso local (Caddy, Tailscale Serve) diz o IP real
     char root[PATH_MAX], web[PATH_MAX], data[PATH_MAX];
     char salt[64], hash[160], power_file[PATH_MAX];
     char bind[48], admin[32], manager[32]; // bind: endereço do painel; admin/manager: nomes das duas contas (manager é opcional)
@@ -54,6 +54,8 @@ static void cfg_load(const char *file) {
         S("salt", cfg.salt); S("password_hash", cfg.hash); S("power_file", cfg.power_file);
         S("bind", cfg.bind); S("admin", cfg.admin); S("manager", cfg.manager);
         if (!strcmp(l, "port")) cfg.port = atoi(v);
+        if (!strcmp(l, "secure_cookie")) cfg.secure_cookie = atoi(v);
+        if (!strcmp(l, "trust_proxy")) cfg.trust_proxy = atoi(v);
         if (!strcmp(l, "idle_w")) cfg.idle_w = atof(v);
         if (!strcmp(l, "max_w")) cfg.max_w = atof(v);
         if (!strcmp(l, "offset_w")) cfg.offset_w = atof(v);
@@ -178,6 +180,80 @@ static int pw_ok(const char *pw, const char *salt, const char *stored) {
     char hx[65]; pwhash(pw, salt, hx);
     return ct_eq(hx, stored);
 }
+/* ---------- TOTP (RFC 6238): segundo fator com app autenticador. SHA-1 só aqui, porque é o que os apps entendem ---------- */
+#define ROL(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
+static void sha1(const uint8_t *in, size_t n, uint8_t out[20]) {
+    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    uint64_t bits = (uint64_t)n * 8;
+    size_t total = ((n + 8) / 64 + 1) * 64;
+    for (size_t off = 0; off < total; off += 64) {
+        uint8_t b[64]; uint32_t w[80];
+        for (int i = 0; i < 64; i++) {
+            size_t k = off + i;
+            b[i] = k < n ? in[k] : k == n ? 0x80 : k >= total - 8 ? (uint8_t)(bits >> (8 * (total - 1 - k))) : 0;
+        }
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)b[i*4] << 24 | (uint32_t)b[i*4+1] << 16 | (uint32_t)b[i*4+2] << 8 | b[i*4+3];
+        for (int i = 16; i < 80; i++) w[i] = ROL(w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16], 1);
+        uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) { f = (bb & c) | (~bb & d); k = 0x5A827999; }
+            else if (i < 40) { f = bb ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (bb & c) | (bb & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = bb ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t t = ROL(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = ROL(bb, 30); bb = a; a = t;
+        }
+        h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) { out[i*4] = h[i] >> 24; out[i*4+1] = h[i] >> 16; out[i*4+2] = h[i] >> 8; out[i*4+3] = h[i]; }
+}
+static void hmac_sha1(const uint8_t *key, size_t kl, const uint8_t *msg, size_t n, uint8_t out[20]) {
+    uint8_t k[64] = {0}, buf[64 + 64], d[20];
+    if (kl > 64) sha1(key, kl, k); else memcpy(k, key, kl);
+    if (n > 64) n = 64; // só usado com o contador de 8 bytes
+    for (int i = 0; i < 64; i++) buf[i] = k[i] ^ 0x36;
+    memcpy(buf + 64, msg, n); sha1(buf, 64 + n, d);
+    for (int i = 0; i < 64; i++) buf[i] = k[i] ^ 0x5c;
+    memcpy(buf + 64, d, 20); sha1(buf, 84, out);
+}
+static const char B32[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+static void b32_enc(const uint8_t *in, size_t n, char *out) { // sem "=": é o formato dos apps autenticadores
+    size_t o = 0; uint32_t acc = 0; int bits = 0;
+    for (size_t i = 0; i < n; i++) { acc = acc << 8 | in[i]; bits += 8; while (bits >= 5) { out[o++] = B32[(acc >> (bits - 5)) & 31]; bits -= 5; } }
+    if (bits) out[o++] = B32[(acc << (5 - bits)) & 31];
+    out[o] = 0;
+}
+static int b32_dec(const char *in, uint8_t *out, size_t cap) { // ignora espaços, '-' e '='; aceita minúsculas; -1 se inválido
+    size_t o = 0; uint32_t acc = 0; int bits = 0;
+    for (; *in; in++) {
+        if (*in == ' ' || *in == '-' || *in == '=') continue;
+        const char *p = strchr(B32, toupper((unsigned char)*in));
+        if (!p || !*in) return -1;
+        acc = acc << 5 | (uint32_t)(p - B32); bits += 5;
+        if (bits >= 8) { if (o >= cap) return -1; out[o++] = (uint8_t)(acc >> (bits - 8)); bits -= 8; }
+    }
+    return (int)o;
+}
+static int totp_at(const uint8_t *key, size_t kl, long long step) { // código de 6 dígitos para o passo (30 s)
+    uint8_t m[8], h[20];
+    for (int i = 7; i >= 0; i--) { m[i] = (uint8_t)step; step >>= 8; }
+    hmac_sha1(key, kl, m, 8, h);
+    int o = h[19] & 15;
+    uint32_t v = ((uint32_t)(h[o] & 0x7f) << 24) | (uint32_t)h[o+1] << 16 | (uint32_t)h[o+2] << 8 | h[o+3];
+    return (int)(v % 1000000);
+}
+// confere o código com tolerância de ±1 passo (relógio do celular adiantado/atrasado). Devolve o passo aceito ou -1.
+// `after`: último passo já usado; um código nunca vale duas vezes (quem espiou o código não reaproveita).
+static long long totp_match(const uint8_t *key, size_t kl, const char *code, long long now_step, long long after) {
+    char c[8]; size_t n = 0;
+    for (; *code && n < 7; code++) if (isdigit((unsigned char)*code)) c[n++] = *code; else if (*code != ' ') return -1;
+    if (n != 6 || *code) return -1;
+    c[6] = 0; int want = atoi(c); long long hit = -1;
+    for (long long s = now_step - 1; s <= now_step + 1; s++) { int ok = totp_at(key, kl, s) == want; if (ok && s > after && hit < 0) hit = s; } // sem saída antecipada
+    return hit;
+}
+
 static int read_pw_tty(const char *prompt, char *out, size_t cap) { // lê sem eco quando é terminal; senão uma linha do stdin
     struct termios o, n; int tty = isatty(0);
     if (tty) { fprintf(stderr, "%s", prompt); tcgetattr(0, &o); n = o; n.c_lflag &= ~ECHO; tcsetattr(0, TCSANOW, &n); }
@@ -699,7 +775,7 @@ static int rl_block(int c, const Req *rq) { // responde 429 e devolve 1 se o IP 
     return 1;
 }
 static void cookie_hdr(char *o, size_t cap, const Req *rq, const char *tok) {
-    snprintf(o, cap, "Set-Cookie: hl=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s\r\n", tok, tok[0] ? 604800 : 0, rq->https ? "; Secure" : "");
+    snprintf(o, cap, "Set-Cookie: hl=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d%s\r\n", tok, tok[0] ? 604800 : 0, rq->https || cfg.secure_cookie ? "; Secure" : "");
 }
 static void hq_path(char *o, size_t c) { snprintf(o, c, "%s/%s.pw", cfg.data, cfg.manager); }
 static int hq_load(char *salt, char *hash) { // "pbkdf2$..." numa palavra, ou "sal sha256" (formato antigo)
@@ -721,6 +797,13 @@ static int hq_create(const char *pw) { // usado só pelo --manager-password (ter
     if (fd >= 0) { rc = write(fd, l, strlen(l)) == (ssize_t)strlen(l) ? 0 : -1; close(fd); if (rc) unlink(p); }
     return rc;
 }
+static int hq_exists(void) { char a[64], b[160]; return hq_load(a, b); }
+static int check_pw(int u, const char *pw) { // senha da conta u (0 admin, 1 gestor)
+    char salt[64] = "", want[160] = "";
+    if (u == 0) { snprintf(salt, sizeof salt, "%s", cfg.salt); snprintf(want, sizeof want, "%s", cfg.hash); }
+    else if (u != 1 || !hq_load(salt, want)) return 0;
+    return want[0] && pw_ok(pw, salt, want);
+}
 // extrai o valor string de uma chave de um JSON simples
 static void jstr(const char *body, const char *key, char *out, size_t cap) {
     char k[48]; snprintf(k, sizeof k, "\"%s\"", key);
@@ -731,6 +814,107 @@ static void jstr(const char *body, const char *key, char *out, size_t cap) {
     for (p++; *p && *p != '"' && n + 1 < cap; p++) { if (*p == '\\' && p[1]) p++; out[n++] = *p; }
     out[n] = 0;
 }
+/* ---------- log de auditoria: data/audit.log, uma linha por ação: "época\tusuário\tip\tação\tdetalhe" ----------
+   Guarda quem entrou (e quem errou a senha), quem mexeu em arquivos, atalhos, tarifa, 2FA e energia. Ao passar de 512 KB vira
+   audit.log.1 (só uma geração: ~10 mil linhas no total). Tabs e quebras de linha nos campos viram espaço. */
+#define AUDIT_MAX (512 * 1024)
+static pthread_mutex_t aumx = PTHREAD_MUTEX_INITIALIZER;
+static void au_clean(char *o, size_t cap, const char *s) {
+    size_t n = 0;
+    for (; s && *s && n + 1 < cap; s++) o[n++] = ((unsigned char)*s < 0x20 || *s == 0x7f) ? ' ' : *s;
+    o[n] = 0;
+}
+static void audit(const char *user, const char *ip, const char *action, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+static void audit(const char *user, const char *ip, const char *action, const char *fmt, ...) {
+    char det[600] = "", d2[600], u[48], i[48], a[48], p[PATH_MAX], p1[PATH_MAX + 4], line[900];
+    if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(det, sizeof det, fmt, ap); va_end(ap); }
+    au_clean(d2, sizeof d2, det); au_clean(u, sizeof u, user && *user ? user : "-"); au_clean(i, sizeof i, ip && *ip ? ip : "-"); au_clean(a, sizeof a, action);
+    int n = snprintf(line, sizeof line, "%lld\t%s\t%s\t%s\t%s\n", (long long)time(NULL), u, i, a, d2);
+    if (n >= (int)sizeof line) { n = sizeof line - 1; line[n - 1] = '\n'; }
+    state_path(p, sizeof p, "audit.log"); snprintf(p1, sizeof p1, "%s.1", p);
+    pthread_mutex_lock(&aumx);
+    struct stat st;
+    if (!stat(p, &st) && st.st_size > AUDIT_MAX) rename(p, p1);
+    int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd >= 0) { if (write(fd, line, n) != n) { /* disco cheio: o painel segue funcionando */ } close(fd); }
+    pthread_mutex_unlock(&aumx);
+}
+// GET /api/audit?n=200: mais recentes primeiro. Lê o arquivo atual e, se faltar, o anterior.
+static void audit_reply(int c, int want) {
+    if (want <= 0 || want > 2000) want = 200;
+    char p[PATH_MAX], p1[PATH_MAX + 4];
+    state_path(p, sizeof p, "audit.log"); snprintf(p1, sizeof p1, "%s.1", p);
+    const char *files[2] = {p, p1};
+    sb b = {0}; int got = 0;
+    sb_add(&b, "{\"entries\":[", 12);
+    pthread_mutex_lock(&aumx);
+    for (int f = 0; f < 2 && got < want; f++) {
+        int fd = open(files[f], O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st; char *all = NULL; ssize_t len = 0;
+        if (!fstat(fd, &st) && st.st_size > 0 && st.st_size <= 4 * AUDIT_MAX && (all = malloc(st.st_size + 1))) {
+            len = read(fd, all, st.st_size); if (len < 0) len = 0; all[len] = 0;
+        }
+        close(fd);
+        if (!all) continue;
+        char *end = all + len;
+        while (end > all && got < want) { // de trás para frente, linha por linha
+            if (end[-1] == '\n') *--end = 0;
+            char *ls = end; while (ls > all && ls[-1] != '\n') ls--;
+            char *fld[5] = {0}; int nf = 0;
+            for (char *q = ls; nf < 5; ) { fld[nf++] = q; char *t = nf < 5 ? strchr(q, '\t') : NULL; if (!t) break; *t = 0; q = t + 1; }
+            if (nf == 5) {
+                if (got++) sb_add(&b, ",", 1);
+                sb_f(&b, "{\"ts\":%lld,\"user\":", atoll(fld[0])); sb_str(&b, fld[1]);
+                sb_add(&b, ",\"ip\":", 6); sb_str(&b, fld[2]); sb_add(&b, ",\"action\":", 10); sb_str(&b, fld[3]);
+                sb_add(&b, ",\"detail\":", 10); sb_str(&b, fld[4]); sb_add(&b, "}", 1);
+            }
+            end = ls;
+        }
+        free(all);
+    }
+    pthread_mutex_unlock(&aumx);
+    sb_add(&b, "]}", 2);
+    reply(c, 200, "application/json", b.p, b.n, NULL);
+    free(b.p);
+}
+
+/* ---------- 2FA por conta: data/<usuário>.totp (0600) = "SEGREDO_BASE32 último_passo_usado" ---------- */
+static pthread_mutex_t tmx = PTHREAD_MUTEX_INITIALIZER;
+static void totp_path(char *o, size_t c, int user) { snprintf(o, c, "%s/%s.totp", cfg.data, uname_(user)); }
+static int totp_load(int user, uint8_t *key, size_t *kl, long long *last) { // 1 se a conta tem 2FA ligado
+    char p[PATH_MAX], l[160], s[120] = ""; long long ls = 0; totp_path(p, sizeof p, user);
+    FILE *f = fopen(p, "r"); if (!f) return 0;
+    char *r = fgets(l, sizeof l, f); fclose(f);
+    if (!r || sscanf(l, "%119s %lld", s, &ls) < 1) return 0;
+    int n = b32_dec(s, key, 64);
+    if (n < 10) return 0;
+    *kl = n; *last = ls;
+    return 1;
+}
+static int totp_store(int user, const uint8_t *key, size_t kl, long long last) {
+    char p[PATH_MAX], tmp[PATH_MAX + 8], s[120], l[200]; totp_path(p, sizeof p, user); snprintf(tmp, sizeof tmp, "%s.tmp", p);
+    b32_enc(key, kl, s);
+    int n = snprintf(l, sizeof l, "%s %lld\n", s, last);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), rc = -1;
+    if (fd >= 0) { rc = write(fd, l, n) == n ? 0 : -1; close(fd); if (!rc) rc = rename(tmp, p); if (rc) unlink(tmp); }
+    return rc;
+}
+static int totp_on(int user) { uint8_t k[64]; size_t kl; long long ls; return totp_load(user, k, &kl, &ls); }
+// 1 se o código vale (e grava o passo, para ninguém reutilizar o mesmo código)
+static int totp_verify(int user, const char *code) {
+    uint8_t k[64]; size_t kl; long long last; int ok = 0;
+    pthread_mutex_lock(&tmx);
+    if (totp_load(user, k, &kl, &last)) {
+        long long s = totp_match(k, kl, code, (long long)time(NULL) / 30, last);
+        if (s >= 0 && !totp_store(user, k, kl, s)) ok = 1;
+    }
+    pthread_mutex_unlock(&tmx);
+    return ok;
+}
+// ativação em duas etapas: /api/2fa/begin (com a senha) gera um segredo pendente; /api/2fa/enable confirma com um código do app
+static struct { uint8_t key[20]; time_t exp; } tpend[2];
+
 /* Primeiro acesso do gestor: só existe se o administrador armar um convite no terminal do servidor (--invite-manager). O convite tem
    um código de uso único e validade; sem ele ninguém na rede consegue definir a senha de uma conta alheia. Armar também aposenta a
    senha antiga (data/<gestor>.pw vira .pw.old), então "esqueci a senha" e "primeiro acesso" são o mesmo caminho. */
@@ -835,10 +1019,10 @@ static void fs_get(int c, const Req *rq) {
 }
 static int rm_cb(const char *p, const struct stat *s, int t, struct FTW *f) { (void)s; (void)t; (void)f; return remove(p); }
 
-static void fs_upload(int c, Req *rq) {
+static int fs_upload(int c, Req *rq, char *done, size_t dcap) { // 0 = gravado; done recebe o caminho relativo final
     char rel[PATH_MAX], dir[PATH_MAX], name[300], fin[PATH_MAX * 2 + 400];
     qget(rq->query, "path", rel, sizeof rel); qget(rq->query, "name", name, sizeof name);
-    if (resolve(rel, dir) || !ok_name(name)) { jerr(c, 400, "destino ou nome inválido"); return; }
+    if (resolve(rel, dir) || !ok_name(name)) { jerr(c, 400, "destino ou nome inválido"); return -1; }
     int fd = -1;
     for (int i = 0; i < 1000 && fd < 0; i++) {
         if (!i) snprintf(fin, sizeof fin, "%s/%s", dir, name);
@@ -848,9 +1032,9 @@ static void fs_upload(int c, Req *rq) {
             snprintf(fin, sizeof fin, "%s/%.*s (%d)%s", dir, stem, name, i, dot && dot != name ? dot : "");
         }
         fd = open(fin, O_WRONLY | O_CREAT | O_EXCL, 0664);
-        if (fd < 0 && errno != EEXIST) { jerr(c, 403, "sem permissão para gravar nessa pasta"); return; }
+        if (fd < 0 && errno != EEXIST) { jerr(c, 403, "sem permissão para gravar nessa pasta"); return -1; }
     }
-    if (fd < 0) { jerr(c, 409, "nome em uso"); return; }
+    if (fd < 0) { jerr(c, 409, "nome em uso"); return -1; }
     long long left = rq->clen;
     int bad = 0;
     size_t first = rq->extra_len < (size_t)left ? rq->extra_len : (size_t)left;
@@ -863,28 +1047,31 @@ static void fs_upload(int c, Req *rq) {
         else left -= r;
     }
     close(fd);
-    if (bad) { unlink(fin); jerr(c, 500, "upload interrompido (disco cheio ou conexão perdida)"); return; }
+    if (bad) { unlink(fin); jerr(c, 500, "upload interrompido (disco cheio ou conexão perdida)"); return -1; }
+    snprintf(done, dcap, "%s", rel_of(fin));
     jok(c);
+    return 0;
 }
-static void fs_op(int c, const char *op, const char *q) {
+static int fs_op(int c, const char *op, const char *q) { // 0 = feito
     char rel[PATH_MAX], p[PATH_MAX], name[300], t[PATH_MAX * 2 + 400];
     qget(q, "path", rel, sizeof rel); qget(q, "name", name, sizeof name);
-    if (resolve(rel, p)) { jerr(c, 404, "não encontrado"); return; }
+    if (resolve(rel, p)) { jerr(c, 404, "não encontrado"); return -1; }
     if (!strcmp(op, "mkdir")) {
-        if (!ok_name(name)) { jerr(c, 400, "nome inválido"); return; }
+        if (!ok_name(name)) { jerr(c, 400, "nome inválido"); return -1; }
         snprintf(t, sizeof t, "%s/%s", p, name);
-        if (mkdir(t, 0775)) { jerr(c, errno == EEXIST ? 409 : 403, errno == EEXIST ? "já existe uma pasta com esse nome" : "sem permissão para criar a pasta"); return; }
+        if (mkdir(t, 0775)) { jerr(c, errno == EEXIST ? 409 : 403, errno == EEXIST ? "já existe uma pasta com esse nome" : "sem permissão para criar a pasta"); return -1; }
     } else {
-        if (!strcmp(p, root_real)) { jerr(c, 403, "a pasta raiz não pode ser alterada"); return; }
+        if (!strcmp(p, root_real)) { jerr(c, 403, "a pasta raiz não pode ser alterada"); return -1; }
         if (!strcmp(op, "rename")) {
-            if (!ok_name(name)) { jerr(c, 400, "nome inválido"); return; }
+            if (!ok_name(name)) { jerr(c, 400, "nome inválido"); return -1; }
             char *sl = strrchr(p, '/');
             snprintf(t, sizeof t, "%.*s/%s", (int)(sl - p), p, name);
-            if (!access(t, F_OK)) { jerr(c, 409, "já existe um item com esse nome"); return; }
-            if (rename(p, t)) { jerr(c, 403, "não foi possível renomear"); return; }
-        } else if (nftw(p, rm_cb, 16, FTW_DEPTH | FTW_PHYS)) { jerr(c, 403, "não foi possível excluir (sem permissão)"); return; }
+            if (!access(t, F_OK)) { jerr(c, 409, "já existe um item com esse nome"); return -1; }
+            if (rename(p, t)) { jerr(c, 403, "não foi possível renomear"); return -1; }
+        } else if (nftw(p, rm_cb, 16, FTW_DEPTH | FTW_PHYS)) { jerr(c, 403, "não foi possível excluir (sem permissão)"); return -1; }
     }
     jok(c);
+    return 0;
 }
 
 /* ---------- rotas ---------- */
@@ -976,25 +1163,33 @@ static void route(int c, Req *rq) {
     if (post && strcmp(rq->xhr, "homelabos")) { jerr(c, 403, "origem não permitida"); return; }
 
     if (!strcmp(p, "/api/login") && post) {
-        char body[768], name[48], pw[256], salt[64] = "", want[160] = "";
+        char body[768], name[48], pw[256], otp[16];
         if (read_body(c, rq, body, sizeof body)) { jerr(c, 400, "pedido inválido"); return; }
-        jstr(body, "user", name, sizeof name); jstr(body, "password", pw, sizeof pw);
+        jstr(body, "user", name, sizeof name); jstr(body, "password", pw, sizeof pw); jstr(body, "otp", otp, sizeof otp);
         if (rl_block(c, rq)) return;
         int u = auth_on() ? user_idx(name) : 0;
-        if (u == 1 && !hq_load(salt, want)) { // gestor sem senha: só há "primeiro acesso" se o administrador armou um convite
+        if (u == 1 && !hq_exists()) { // gestor sem senha: só há "primeiro acesso" se o administrador armou um convite
             char ic[16];
             if (inv_load(ic)) { const char *m = "{\"error\":\"Primeiro acesso: defina sua senha.\",\"setup\":1}"; reply(c, 409, "application/json", m, strlen(m), NULL); return; }
             u = -1;
         }
-        if (u == 0) { snprintf(salt, sizeof salt, "%s", cfg.salt); snprintf(want, sizeof want, "%s", cfg.hash); }
-        int good = u >= 0 && want[0] && pw_ok(pw, salt, want);
+        int good = u >= 0 && check_pw(u, pw);
         if (u < 0) pw_ok(pw, "", "pbkdf2$600000$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"); // mesmo custo com usuário inválido, para o tempo não revelar quem existe
         if (u >= 0 && (!auth_on() || good)) {
+            if (auth_on() && totp_on(u)) { // senha certa; falta o segundo fator
+                if (!otp[0]) { const char *m = "{\"error\":\"Digite o código de 6 dígitos do app autenticador.\",\"otp\":1}"; reply(c, 401, "application/json", m, strlen(m), NULL); return; }
+                if (!totp_verify(u, otp)) {
+                    rl_fail(rq->ip); audit(uname_(u), rq->ip, "login-falhou", "código 2FA errado");
+                    sleep(1);
+                    const char *m = "{\"error\":\"Código incorreto ou já usado. Espere o próximo.\",\"otp\":1}"; reply(c, 401, "application/json", m, strlen(m), NULL); return;
+                }
+            }
             char tok[33], ex[200];
             session_new(tok, u); rl_clear(rq->ip);
             cookie_hdr(ex, sizeof ex, rq, tok);
+            audit(uname_(u), rq->ip, "login", auth_on() && totp_on(u) ? "senha + 2FA" : "senha");
             reply(c, 200, "application/json", "{\"ok\":1}", 8, ex);
-        } else { rl_fail(rq->ip); sleep(1); jerr(c, 401, "Usuário ou senha incorretos."); }
+        } else { rl_fail(rq->ip); audit(name, rq->ip, "login-falhou", u < 0 ? "usuário inexistente" : "senha errada"); sleep(1); jerr(c, 401, "Usuário ou senha incorretos."); }
         return;
     }
     if (!strcmp(p, "/api/setup") && post) {
@@ -1007,18 +1202,21 @@ static void route(int c, Req *rq) {
         if (!ct_eq(code, ic)) {
             rl_fail(rq->ip);
             if (++inv_fails >= 10) { char ip[PATH_MAX]; inv_path(ip, sizeof ip); unlink(ip); }
+            audit(name, rq->ip, "convite-falhou", "código de convite errado");
             sleep(1); jerr(c, 403, "Código de convite incorreto."); return;
         }
         if (strlen(pw) < 8) { jerr(c, 400, "A senha precisa ter pelo menos 8 caracteres."); return; }
         if (hq_create(pw)) { jerr(c, 500, "não foi possível gravar a senha"); return; }
         { char ip[PATH_MAX]; inv_path(ip, sizeof ip); unlink(ip); } // uso único
         session_new(tok, 1); rl_clear(rq->ip);
+        audit(cfg.manager, rq->ip, "primeiro-acesso", "senha definida pelo convite");
         cookie_hdr(ex, sizeof ex, rq, tok);
         reply(c, 200, "application/json", "{\"ok\":1}", 8, ex);
         return;
     }
     if (!strcmp(p, "/api/logout")) {
         char ex[200];
+        { int lu = session_user(rq); if (lu >= 0 && auth_on()) audit(uname_(lu), rq->ip, "logout", NULL); }
         session_end(rq); cookie_hdr(ex, sizeof ex, rq, "");
         reply(c, 200, "application/json", "{\"ok\":1}", 8, ex);
         return;
@@ -1027,9 +1225,61 @@ static void route(int c, Req *rq) {
     if (user < 0) { jerr(c, 401, "faça login"); return; }
     int admin = user == 0;
 
+    const char *me = uname_(user);
     if (!strcmp(p, "/api/me")) {
-        char b[96]; int n = snprintf(b, sizeof b, "{\"ok\":1,\"user\":\"%s\",\"role\":\"%s\"}", uname_(user), admin ? "admin" : "gestor");
+        char b[128]; int n = snprintf(b, sizeof b, "{\"ok\":1,\"user\":\"%s\",\"role\":\"%s\",\"totp\":%d}", me, admin ? "admin" : "gestor", auth_on() && totp_on(user));
         reply(c, 200, "application/json", b, n, NULL); return;
+    }
+    // 2FA da própria conta. Ligar e desligar pedem a senha (uma sessão roubada sozinha não liga 2FA para trancar o dono fora,
+    // nem desliga para facilitar a próxima invasão); desligar pede também um código válido.
+    if (post && !strncmp(p, "/api/2fa/", 9)) {
+        char body[768], pw[256], code[16];
+        if (!auth_on()) { jerr(c, 400, "Defina uma senha (password_hash) antes de ligar o 2FA."); return; }
+        if (read_body(c, rq, body, sizeof body)) { jerr(c, 400, "pedido inválido"); return; }
+        jstr(body, "password", pw, sizeof pw); jstr(body, "code", code, sizeof code);
+        if (rl_block(c, rq)) return;
+        const char *op = p + 9;
+        if (!strcmp(op, "begin") || !strcmp(op, "disable")) {
+            if (!check_pw(user, pw)) { rl_fail(rq->ip); audit(me, rq->ip, "2fa-falhou", "senha errada"); sleep(1); jerr(c, 403, "Senha incorreta."); return; }
+        }
+        if (!strcmp(op, "begin")) {
+            if (totp_on(user)) { jerr(c, 409, "O 2FA já está ligado nesta conta."); return; }
+            char sec[40], uri[256], b[400];
+            pthread_mutex_lock(&tmx);
+            rand_bytes(tpend[user].key, 20); tpend[user].exp = time(NULL) + 600;
+            b32_enc(tpend[user].key, 20, sec);
+            pthread_mutex_unlock(&tmx);
+            snprintf(uri, sizeof uri, "otpauth://totp/homelabOS:%s?secret=%s&issuer=homelabOS&digits=6&period=30", me, sec);
+            int n = snprintf(b, sizeof b, "{\"ok\":1,\"secret\":\"%s\",\"uri\":\"%s\"}", sec, uri);
+            reply(c, 200, "application/json", b, n, NULL); return;
+        }
+        if (!strcmp(op, "enable")) {
+            pthread_mutex_lock(&tmx);
+            int live = tpend[user].exp > time(NULL);
+            long long s = live ? totp_match(tpend[user].key, 20, code, (long long)time(NULL) / 30, -1) : -1;
+            int rc = s >= 0 ? totp_store(user, tpend[user].key, 20, s) : -1;
+            if (!rc) { memset(&tpend[user], 0, sizeof tpend[user]); }
+            pthread_mutex_unlock(&tmx);
+            if (!live) { jerr(c, 410, "A configuração expirou (10 min). Comece de novo."); return; }
+            if (s < 0) { rl_fail(rq->ip); jerr(c, 400, "Código incorreto. Confira o relógio do celular e tente o próximo código."); return; }
+            if (rc) { jerr(c, 500, "não foi possível gravar o segredo"); return; }
+            rl_clear(rq->ip); audit(me, rq->ip, "2fa-ligado", NULL);
+            jok(c); return;
+        }
+        if (!strcmp(op, "disable")) {
+            if (!totp_on(user)) { jerr(c, 409, "O 2FA já está desligado."); return; }
+            if (!totp_verify(user, code)) { rl_fail(rq->ip); audit(me, rq->ip, "2fa-falhou", "código errado ao desligar"); sleep(1); jerr(c, 403, "Código incorreto ou já usado."); return; }
+            char tp[PATH_MAX]; totp_path(tp, sizeof tp, user);
+            if (unlink(tp)) { jerr(c, 500, "não foi possível desligar"); return; }
+            rl_clear(rq->ip); audit(me, rq->ip, "2fa-desligado", NULL);
+            jok(c); return;
+        }
+        jerr(c, 404, "rota inexistente"); return;
+    }
+    if (!strcmp(p, "/api/audit")) {
+        if (!admin) { jerr(c, 403, "Sem permissão para esta área."); return; }
+        char nb[16]; qget(rq->query, "n", nb, sizeof nb);
+        audit_reply(c, atoi(nb)); return;
     }
     // o gestor (manager=) só vê o painel do servidor: nada de arquivos ou tarifa; atalhos só os marcados "all" (leitura)
     if (!admin && (!strncmp(p, "/api/fs/", 8) || (post && !strcmp(p, "/api/apps")) || !strcmp(p, "/api/settings"))) {
@@ -1044,6 +1294,7 @@ static void route(int c, Req *rq) {
         if (pid == 0) { execl("/usr/bin/sudo", "sudo", "-n", "/usr/bin/systemctl", op, (char *)NULL); _exit(127); }
         int st = 0;
         if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st)) { jerr(c, 500, "O servidor não liberou esta ação. Rode o script de configuração de energia."); return; }
+        audit(me, rq->ip, op, "comando de energia aceito");
         jok(c); return;
     }
     if (!strcmp(p, "/api/metrics")) { char b[sizeof snap]; snap_copy(b, sizeof b); reply(c, 200, "application/json", b, strlen(b), NULL); return; }
@@ -1056,6 +1307,7 @@ static void route(int c, Req *rq) {
         double v = k && (k = strchr(k, ':')) ? atof(k + 1) : -1;
         if (v < 0 || v > 100) { jerr(c, 400, "valor do kWh inválido"); return; }
         pthread_mutex_lock(&mx); price = v; state_save(); pthread_mutex_unlock(&mx);
+        audit(me, rq->ip, "tarifa", "kWh = %.4f", v);
         jok(c); return;
     }
     if (!strcmp(p, "/api/apps")) {
@@ -1069,7 +1321,7 @@ static void route(int c, Req *rq) {
             FILE *f = fopen(ap, "w");
             if (f) { fputs(body, f); fclose(f); }
             pthread_mutex_unlock(&am);
-            if (f) jok(c); else jerr(c, 500, "não foi possível salvar");
+            if (f) { audit(me, rq->ip, "atalhos", "lista de atalhos salva (%zu bytes)", strlen(body)); jok(c); } else jerr(c, 500, "não foi possível salvar");
         } else {
             int fd = open(ap, O_RDONLY);
             if (fd >= 0 && !admin) {
@@ -1088,11 +1340,62 @@ static void route(int c, Req *rq) {
     if (!root_real[0]) { jerr(c, 503, "pasta compartilhada não encontrada no servidor"); return; }
     if (!strcmp(p, "/api/fs/list")) { fs_list(c, rq->query); return; }
     if (!strcmp(p, "/api/fs/get")) { fs_get(c, rq); return; }
-    if (post && !strcmp(p, "/api/fs/upload")) { fs_upload(c, rq); return; }
-    if (post && !strcmp(p, "/api/fs/mkdir")) { fs_op(c, "mkdir", rq->query); return; }
-    if (post && !strcmp(p, "/api/fs/rename")) { fs_op(c, "rename", rq->query); return; }
-    if (post && !strcmp(p, "/api/fs/delete")) { fs_op(c, "delete", rq->query); return; }
+    if (post && !strncmp(p, "/api/fs/", 8)) {
+        const char *op = p + 8; char path[PATH_MAX], name[300], done[PATH_MAX + 320] = "";
+        qget(rq->query, "path", path, sizeof path); qget(rq->query, "name", name, sizeof name);
+        int r = !strcmp(op, "upload") ? fs_upload(c, rq, done, sizeof done) : !strcmp(op, "mkdir") || !strcmp(op, "rename") || !strcmp(op, "delete") ? fs_op(c, op, rq->query) : -2;
+        if (r == -2) { jerr(c, 404, "rota inexistente"); return; }
+        if (!r) {
+            if (!strcmp(op, "upload")) audit(me, rq->ip, "arquivo-enviado", "%s (%lld bytes)", done, rq->clen);
+            else if (!strcmp(op, "rename")) audit(me, rq->ip, "arquivo-renomeado", "%s -> %s", path, name);
+            else if (!strcmp(op, "mkdir")) audit(me, rq->ip, "pasta-criada", "%s/%s", strcmp(path, "/") ? path : "", name);
+            else audit(me, rq->ip, "arquivo-excluido", "%s", path);
+        }
+        return;
+    }
     jerr(c, 404, "rota inexistente");
+}
+
+/* Interpreta o cabeçalho já recebido (buf termina em "\r\n\r\n", he aponta para ele). `loop`: a conexão veio do próprio servidor
+   (proxy reverso local ou cloudflared): só então valem os cabeçalhos que dizem o IP real e o protocolo. Separado da rede para o fuzzer. */
+static int parse_head(char *buf, char *he, size_t len, Req *rq, int loop) {
+    rq->extra = he + 4; rq->extra_len = buf + len - (he + 4);
+    *he = 0;
+    char target[3072];
+    if (sscanf(buf, "%7s %3071s", rq->method, target) != 2) return -1;
+    char *qm = strchr(target, '?');
+    if (qm) { *qm++ = 0; snprintf(rq->query, sizeof rq->query, "%s", qm); }
+    urldecode(rq->path, target, sizeof rq->path);
+    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
+        l += 2;
+        if (loop && !strncasecmp(l, "cf-connecting-ip:", 17)) {
+            const char *v = l + 17; while (*v == ' ') v++;
+            size_t n = strspn(v, "0123456789abcdefABCDEF:.");
+            if (n && n < sizeof rq->ip) snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v);
+        }
+        else if (loop && cfg.trust_proxy && !strncasecmp(l, "x-forwarded-for:", 16)) {
+            // o último endereço é o que o proxy local viu; os anteriores o cliente pode ter inventado
+            size_t ll = strcspn(l, "\r\n");
+            const char *e = l + ll, *v = memrchr(l + 16, ',', ll - 16);
+            v = v ? v + 1 : l + 16;
+            while (v < e && *v == ' ') v++;
+            size_t n = strspn(v, "0123456789abcdefABCDEF:.");
+            if (n && n < sizeof rq->ip && v + n <= e) snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v);
+        }
+        else if (loop && !strncasecmp(l, "x-forwarded-proto:", 18)) rq->https = strncasecmp(l + 18 + strspn(l + 18, " "), "https", 5) == 0;
+        else if (!strncasecmp(l, "x-requested-with:", 17)) snprintf(rq->xhr, sizeof rq->xhr, "%.*s", (int)strcspn(l + 17 + strspn(l + 17, " "), "\r\n"), l + 17 + strspn(l + 17, " "));
+        else if (!strncasecmp(l, "cookie:", 7)) snprintf(rq->cookie, sizeof rq->cookie, "%.*s", (int)strcspn(l + 7, "\r\n"), l + 7);
+        else if (!strncasecmp(l, "content-length:", 15)) rq->clen = atoll(l + 15);
+        else if (!strncasecmp(l, "range:", 6)) {
+            const char *r = strstr(l, "bytes=");
+            if (r && r < l + strcspn(l, "\r\n")) {
+                r += 6; rq->has_range = 1;
+                if (*r == '-') { rq->r0 = -1; rq->r1 = atoll(r + 1); }
+                else { rq->r0 = atoll(r); const char *d = strchr(r, '-'); rq->r1 = d && isdigit((unsigned char)d[1]) ? atoll(d + 1) : -1; }
+            }
+        }
+    }
+    return 0;
 }
 
 static int nconn;
@@ -1116,33 +1419,7 @@ static void *conn_thread(void *arg) {
     struct sockaddr_in pa; socklen_t pl = sizeof pa;
     int loop = 0;
     if (!getpeername(c, (struct sockaddr *)&pa, &pl)) { inet_ntop(AF_INET, &pa.sin_addr, rq.ip, sizeof rq.ip); loop = (ntohl(pa.sin_addr.s_addr) >> 24) == 127; }
-    rq.extra = he + 4; rq.extra_len = buf + len - (he + 4);
-    *he = 0;
-    char target[3072];
-    if (sscanf(buf, "%7s %3071s", rq.method, target) != 2) goto done;
-    char *qm = strchr(target, '?');
-    if (qm) { *qm++ = 0; snprintf(rq.query, sizeof rq.query, "%s", qm); }
-    urldecode(rq.path, target, sizeof rq.path);
-    for (char *l = strstr(buf, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
-        l += 2;
-        if (loop && !strncasecmp(l, "cf-connecting-ip:", 17)) {
-            const char *v = l + 17; while (*v == ' ') v++;
-            size_t n = strspn(v, "0123456789abcdefABCDEF:.");
-            if (n && n < sizeof rq.ip) snprintf(rq.ip, sizeof rq.ip, "%.*s", (int)n, v);
-        }
-        else if (loop && !strncasecmp(l, "x-forwarded-proto:", 18)) rq.https = strncasecmp(l + 18 + strspn(l + 18, " "), "https", 5) == 0;
-        else if (!strncasecmp(l, "x-requested-with:", 17)) snprintf(rq.xhr, sizeof rq.xhr, "%.*s", (int)strcspn(l + 17 + strspn(l + 17, " "), "\r\n"), l + 17 + strspn(l + 17, " "));
-        else if (!strncasecmp(l, "cookie:", 7)) snprintf(rq.cookie, sizeof rq.cookie, "%.*s", (int)strcspn(l + 7, "\r\n"), l + 7);
-        else if (!strncasecmp(l, "content-length:", 15)) rq.clen = atoll(l + 15);
-        else if (!strncasecmp(l, "range:", 6)) {
-            const char *r = strstr(l, "bytes=");
-            if (r && r < l + strcspn(l, "\r\n")) {
-                r += 6; rq.has_range = 1;
-                if (*r == '-') { rq.r0 = -1; rq.r1 = atoll(r + 1); }
-                else { rq.r0 = atoll(r); const char *d = strchr(r, '-'); rq.r1 = d && isdigit((unsigned char)d[1]) ? atoll(d + 1) : -1; }
-            }
-        }
-    }
+    if (parse_head(buf, he, len, &rq, loop)) goto done;
     route(c, &rq);
 done:
     close(c);
@@ -1152,6 +1429,7 @@ done:
 
 static void on_sig(int s) { (void)s; quit = 1; }
 
+#ifndef HOMELABOS_NO_MAIN // o fuzzer (fuzz/) inclui este arquivo e traz o próprio main
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--hash")) { // a senha vem do terminal (ou do stdin), nunca de um argumento visível no ps
         char pw[256], out[200];
@@ -1166,8 +1444,18 @@ int main(int argc, char **argv) {
         if (!cfg.manager[0]) { fprintf(stderr, "Defina manager=<nome> no homelab.conf antes.\n"); return 1; }
         mkdir(cfg.data, 0700);
         if (inv_arm(hrs, code)) { perror("gravar o convite"); return 1; }
+        audit(cfg.manager, "terminal", "convite-armado", "convite de primeiro acesso por %d h", hrs);
         fprintf(stderr, "Convite aberto para \"%s\" por %d h. A senha antiga dele deixou de valer.\n", cfg.manager, hrs);
         printf("%s\n", code);
+        return 0;
+    }
+    if (argc > 3 && !strcmp(argv[3], "--2fa-off")) { // homelabos -c homelab.conf --2fa-off [usuário]: perdeu o celular? só pelo terminal do servidor
+        int u = argc > 4 ? user_idx(argv[4]) : 0;
+        if (u < 0) { fprintf(stderr, "Usuário desconhecido: %s\n", argv[4]); return 1; }
+        char tp[PATH_MAX]; totp_path(tp, sizeof tp, u);
+        if (unlink(tp) && errno != ENOENT) { perror("desligar o 2FA"); return 1; }
+        audit(uname_(u), "terminal", "2fa-desligado", "pelo terminal do servidor (--2fa-off)");
+        fprintf(stderr, "2FA de \"%s\" desligado. Na próxima entrada basta a senha.\n", uname_(u));
         return 0;
     }
     if (argc > 3 && !strcmp(argv[3], "--manager-password")) {
@@ -1177,6 +1465,7 @@ int main(int argc, char **argv) {
         if (read_pw_tty("Nova senha do gestor: ", pw, sizeof pw) || strlen(pw) < 8) { fprintf(stderr, "A senha precisa ter pelo menos 8 caracteres.\n"); return 1; }
         if (isatty(0) && (read_pw_tty("Repita: ", pw2, sizeof pw2) || strcmp(pw, pw2))) { fprintf(stderr, "As senhas não são iguais.\n"); return 1; }
         if (hq_create(pw)) { perror("gravar a senha"); return 1; }
+        audit(cfg.manager, "terminal", "senha-gestor", "senha do gestor trocada pelo terminal (--manager-password)");
         fprintf(stderr, "Senha do gestor \"%s\" gravada.\n", cfg.manager);
         return 0;
     }
@@ -1216,3 +1505,4 @@ int main(int argc, char **argv) {
         }
     }
 }
+#endif

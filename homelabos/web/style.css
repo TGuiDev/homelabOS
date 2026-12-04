@@ -384,3 +384,20 @@ dialog[open]::backdrop { opacity: 1; }
 @media (max-width: 560px) { .top { gap: 10px; } .top-r { gap: 8px; } .pill { padding: 0 10px; gap: 6px; font-size: 12px; } .bat-s { display: none; } }
 @media (max-width: 400px) { #live-t { display: none; } #live { padding: 0 9px; } }
 .power-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* atividade (log de auditoria) */
+.au-head, .au-row { display: grid; grid-template-columns: 116px 96px 150px minmax(0, 1fr) 120px; align-items: center; gap: 12px; padding: 0 20px; }
+.au-head { height: 38px; color: var(--t3); font-size: 12.5px; border-bottom: 1px solid var(--line); }
+.au-row { min-height: 44px; padding-top: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.au-row:last-child { border-bottom: 0; }
+.au-row > span { overflow-wrap: anywhere; }
+.au-row .t, .au-row .ip { color: var(--t2); font-variant-numeric: tabular-nums; }
+.au-head .r, .au-row .ip { text-align: right; }
+.au-row.bad .a { color: var(--t1); font-weight: 600; }
+@media (max-width: 860px) { .au-head, .au-row { grid-template-columns: 90px 80px minmax(0, 1fr); padding: 0 14px; } .au-row { padding-top: 8px; padding-bottom: 8px; } }
+
+/* 2FA */
+.tfa-secret { display: grid; gap: 10px; padding: 14px; border-radius: 12px; border: 1px solid var(--line2); background: var(--s2); }
+.tfa-secret code { font: 15px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacing: .06em; overflow-wrap: anywhere; user-select: all; }
+.tfa-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+#tfa-tag.on { background: var(--t1); border-color: var(--t1); color: #000; }
