@@ -3,6 +3,7 @@
 static void on_sig(int s) { (void)s; quit = 1; }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) { printf("hosting %s\n", HL_VERSION); return 0; }
     cfg_load(argc > 2 && !strcmp(argv[1], "-c") ? argv[2] : "hosting.conf");
     umask(077); // tudo o que o hosting cria é só do dono (tokens, logs, estatísticas, código dos apps)
     signal(SIGPIPE, SIG_IGN);
@@ -41,7 +42,7 @@ int main(int argc, char **argv) {
     int bound = -1;
     for (int tr = 0; tr < 40 && bound; tr++) { bound = bind(s, (struct sockaddr *)&a, sizeof a); if (bound) usleep(250000); } // reinício: a instância anterior pode estar saindo
     if (bound || listen(s, 64)) { perror("bind/listen"); return 1; }
-    fprintf(stderr, "hosting em http://%s:%d (dados: %s)\n", cfg.bind, cfg.port, cfg.data);
+    fprintf(stderr, "hosting %s em http://%s:%d (dados: %s)\n", HL_VERSION, cfg.bind, cfg.port, cfg.data);
     fprintf(stderr, "sandbox dos apps nativos: %s\n", !cfg.sandbox ? "desligado (sandbox=0)" : ll_abi() >= 1 ? "ativo (Landlock)" : "INDISPONÍVEL neste kernel: apps nativos têm os mesmos acessos do serviço");
 
     pthread_attr_t at;

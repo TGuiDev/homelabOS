@@ -1,0 +1,32 @@
+# Testes a cada push e pull request: compila com avisos, roda o corpus do fuzzer com AddressSanitizer
+# e as duas suítes herméticas (homelabos/test.sh e hosting/test.sh).
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"] # a tag tem o próprio workflow (release.yml), que roda os testes antes de publicar
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependências
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc make git curl python3 openssl
+      - name: Compilar (avisos viram erro)
+        run: make CFLAGS="-O2 -Wall -Wextra -Wno-format-truncation -Werror -pthread"
+      - name: Testes (fuzz-check + homelabos + hosting)
+        run: |
+          git config --global user.email ci@localhost
+          git config --global user.name ci
+          make test

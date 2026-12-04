@@ -1,4 +1,8 @@
 CFLAGS ?= -O2 -Wall -Wextra -Wno-format-truncation -pthread
+# versão: arquivo VERSION, mais o commit quando o código não está exatamente numa tag v*; o release passa VERSION=x.y.z
+VERSION ?= $(shell v=$$(cat VERSION 2>/dev/null || echo dev); d=$$(git describe --tags --exact-match --match 'v*' 2>/dev/null); \
+	c=$$(git rev-parse --short HEAD 2>/dev/null); if [ -n "$$d" ] || [ -z "$$c" ]; then echo $$v; else echo $$v+$$c; fi)
+VFLAG = -DHL_VERSION='"$(VERSION)"'
 FUZZ_CC ?= clang
 FUZZ_SECONDS ?= 60
 FUZZ_FLAGS = -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -pthread -w
@@ -9,10 +13,10 @@ HOSTING_SRC = $(filter-out hosting/main.c,$(wildcard hosting/*.c))
 all: homelabos/homelabos hosting/hosting
 
 homelabos/homelabos: homelabos/server.c
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) $(LDFLAGS) $(VFLAG) -o $@ $<
 
 hosting/hosting: hosting/main.c $(HOSTING_SRC) hosting/hosting.h
-	$(CC) $(CFLAGS) -o $@ hosting/main.c $(HOSTING_SRC)
+	$(CC) $(CFLAGS) $(LDFLAGS) $(VFLAG) -o $@ hosting/main.c $(HOSTING_SRC)
 
 test: all fuzz-check
 	cd homelabos && ./test.sh
@@ -39,6 +43,20 @@ fuzz-check: fuzz/print_unpacker
 
 clean:
 	rm -f homelabos/homelabos hosting/hosting fuzz/fuzz_homelabos fuzz/fuzz_hosting fuzz/check_homelabos fuzz/check_hosting fuzz/print_unpacker
-	rm -rf fuzz/out
+	rm -rf fuzz/out dist
 
-.PHONY: all test fuzz fuzz-run fuzz-check clean
+# pacote de release: dist/homelabos-<versão>-linux-<arquitetura>.tar.gz com o mesmo layout do repositório
+# (sudo bash deploy/install.sh roda direto dele, sem compilar).
+# Ex.: make dist VERSION=0.1.0 ARCH=arm64 CC=aarch64-linux-gnu-gcc LDFLAGS=-static
+ARCH ?= $(shell uname -m)
+DIST = homelabos-$(VERSION)-linux-$(ARCH)
+dist: clean all
+	mkdir -p dist/$(DIST)/homelabos dist/$(DIST)/hosting
+	cp homelabos/homelabos homelabos/homelab.conf.example dist/$(DIST)/homelabos/ && cp -r homelabos/web dist/$(DIST)/homelabos/
+	cp hosting/hosting hosting/hosting.conf.example hosting/README.md dist/$(DIST)/hosting/ && cp -r hosting/web dist/$(DIST)/hosting/
+	mkdir -p dist/$(DIST)/docs && cp docs/*.md dist/$(DIST)/docs/
+	cp -r deploy LICENSE README.md SECURITY.md VERSION dist/$(DIST)/
+	tar -C dist -czf dist/$(DIST).tar.gz --owner=0 --group=0 --sort=name $(DIST)
+	@echo dist/$(DIST).tar.gz
+
+.PHONY: all test fuzz fuzz-run fuzz-check clean dist

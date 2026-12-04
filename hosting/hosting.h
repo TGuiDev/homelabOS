@@ -14,6 +14,9 @@
 #ifndef HOSTING_H
 #define HOSTING_H
 #define _GNU_SOURCE
+#ifndef HL_VERSION
+#define HL_VERSION "dev" // o Makefile passa -DHL_VERSION com o arquivo VERSION
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>

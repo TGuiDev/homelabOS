@@ -1,0 +1,100 @@
+# Release: ao enviar uma tag vX.Y.Z (igual ao arquivo VERSION), roda os testes, compila binários estáticos para
+# x86_64 e arm64 (Raspberry Pi 3/4/5 com sistema de 64 bits) e publica um release com os pacotes e o SHA256SUMS.
+#   echo 0.2.0 > VERSION && git commit -am "versão 0.2.0" && git tag v0.2.0 && git push origin main v0.2.0
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: A tag confere com o arquivo VERSION
+        run: |
+          v=$(cat VERSION)
+          [ "${GITHUB_REF_NAME}" = "v$v" ] || { echo "::error::tag ${GITHUB_REF_NAME} mas VERSION diz $v"; exit 1; }
+      - name: Dependências
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc make git curl python3 openssl
+      - name: Testes
+        run: |
+          git config --global user.email ci@localhost
+          git config --global user.name ci
+          make test
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            cc: gcc
+            pkg: gcc
+            qemu: ""
+          - arch: arm64
+            cc: aarch64-linux-gnu-gcc
+            pkg: gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+            qemu: qemu-aarch64-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compilador
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq make ${{ matrix.pkg }}
+      - name: "Compilar (estático: roda em qualquer distribuição, de Debian 11 a Raspberry Pi OS)"
+        run: make dist VERSION="$(cat VERSION)" ARCH=${{ matrix.arch }} CC=${{ matrix.cc }} LDFLAGS="-static -s"
+      - name: Conferir o binário
+        run: |
+          d=dist/homelabos-$(cat VERSION)-linux-${{ matrix.arch }}
+          file $d/homelabos/homelabos $d/hosting/hosting
+          ${{ matrix.qemu }} $d/homelabos/homelabos --version | grep -qx "homelabOS $(cat VERSION)"
+          ${{ matrix.qemu }} $d/hosting/hosting --version | grep -qx "hosting $(cat VERSION)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # criar o release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # as notas listam os commits desde a tag anterior
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Notas e checksums
+        run: |
+          cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS && cd ..
+          prev=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          {
+            echo "## Instalar"
+            echo
+            echo '```bash'
+            echo "curl -LO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/homelabos-${GITHUB_REF_NAME#v}-linux-\$(uname -m | sed 's/aarch64/arm64/').tar.gz"
+            echo "tar xzf homelabos-*.tar.gz && cd homelabos-${GITHUB_REF_NAME#v}-linux-*"
+            echo "sudo bash deploy/install.sh            # acrescente --hosting para a Hospedagem"
+            echo '```'
+            echo
+            echo "Binários estáticos: x86_64 e arm64 (Raspberry Pi 3/4/5 com sistema de 64 bits). Confira com \`sha256sum -c SHA256SUMS\`."
+            echo
+            echo "## Mudanças${prev:+ desde $prev}"
+            echo
+            git log --no-merges --format='- %s (%h)' ${prev:+$prev..}"${GITHUB_REF_NAME}"
+          } > notes.md
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS --title "${GITHUB_REF_NAME}" --notes-file notes.md --verify-tag

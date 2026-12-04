@@ -30,6 +30,10 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
+#ifndef HL_VERSION
+#define HL_VERSION "dev" // o Makefile passa -DHL_VERSION com o arquivo VERSION
+#endif
+
 /* ---------- config ---------- */
 static struct {
     int port, secure_cookie, trust_proxy; // secure_cookie: cookie só por HTTPS; trust_proxy: proxy reverso local (Caddy, Tailscale Serve) diz o IP real
@@ -1541,6 +1545,7 @@ static void on_sig(int s) { (void)s; quit = 1; }
 
 #ifndef HOMELABOS_NO_MAIN // o fuzzer (fuzz/) inclui este arquivo e traz o próprio main
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) { printf("homelabOS %s\n", HL_VERSION); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--hash")) { // a senha vem do terminal (ou do stdin), nunca de um argumento visível no ps
         char pw[256], out[200];
         if (read_pw_tty("Senha do administrador: ", pw, sizeof pw) || strlen(pw) < 8) { fprintf(stderr, "A senha precisa ter pelo menos 8 caracteres.\n"); return 1; }
@@ -1600,7 +1605,7 @@ int main(int argc, char **argv) {
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(cfg.port), .sin_addr = bind_ip};
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 128)) { perror("bind/listen"); return 1; }
-    fprintf(stderr, "homelabOS em http://%s:%d (arquivos: %s)\n", cfg.bind, cfg.port, root_real[0] ? root_real : "desativado");
+    fprintf(stderr, "homelabOS %s em http://%s:%d (arquivos: %s)\n", HL_VERSION, cfg.bind, cfg.port, root_real[0] ? root_real : "desativado");
 
     pthread_attr_t at;
     pthread_attr_init(&at);

@@ -22,7 +22,9 @@ More: [login](docs/screens/login.png) · [system](docs/screens/os-sistema.png) �
 https://raw.githubusercontent.com/joaoaugusto-dev/homelabOS/main/INSTALL-AGENT.md
 ```
 
-Or install by hand:
+Or download a release: every `vX.Y.Z` tag publishes static binaries for **x86_64** and **arm64** (Raspberry Pi 3/4/5 with a 64-bit OS) on the [releases page](../../releases), with the web files, `deploy/` and a `SHA256SUMS`. Unpack it and run `sudo bash deploy/install.sh [--hosting]`; no compiler needed. `homelabos --version` and `hosting --version` print the version.
+
+Or build by hand:
 
 Requirements: Linux, `gcc`, `make`. Hosting also uses `git`, `curl`, `python3`, and optionally `podman`, PostgreSQL, MariaDB and `cloudflared`.
 
@@ -59,6 +61,14 @@ Both programs were hardened with the assumption that the source is public and th
 - HTTP parsers and the upload extractor are fuzzed (libFuzzer + ASan/UBSan); `make test` replays the corpus.
 - Only the administrator can run build/start commands directly on the server; other users are limited to containers.
 
+## Versions and releases
+
+The version lives in [`VERSION`](VERSION) and is compiled into both binaries (`--version`; builds outside a tag add the commit, e.g. `0.1.0+bf11b80`). To cut a release, bump the file, tag and push: the [`release`](.github/workflows/release.yml) workflow runs the tests, cross-compiles static x86_64/arm64 binaries (checking the arm64 one under QEMU), and publishes the tarballs with the commit list since the previous tag. The [`ci`](.github/workflows/ci.yml) workflow runs `make test` on every push and pull request. Locally, `make dist` builds the same tarball (`make dist ARCH=arm64 CC=aarch64-linux-gnu-gcc LDFLAGS=-static` to cross-compile).
+
+```sh
+echo 0.2.0 > VERSION && git commit -am "versão 0.2.0" && git tag v0.2.0 && git push origin main v0.2.0
+```
+
 ## Repository layout
 
 ```
@@ -67,6 +77,7 @@ hosting/     app platform (one module per area: http.c, api.c, deploy.c, proxy.c
 deploy/      systemd units, installer, database-admin helper, HTTPS setup (https.sh)
 fuzz/        fuzz harnesses and corpus (make fuzz-check / fuzz-run)
 docs/        HTTPS guide, screenshots
+.github/     CI (make test) and release workflows
 ```
 
 ## License
