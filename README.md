@@ -63,7 +63,7 @@ Both programs were hardened with the assumption that the source is public and th
 
 ```
 homelabos/   dashboard + file manager (server.c, web/, test.sh)
-hosting/     app platform (hosting.c, web/, test.sh)
+hosting/     app platform (one module per area: http.c, api.c, deploy.c, proxy.c, stats.c, db.c... see hosting.h; web/, test.sh)
 deploy/      systemd units, installer, database-admin helper, HTTPS setup (https.sh)
 fuzz/        fuzz harnesses and corpus (make fuzz-check / fuzz-run)
 docs/        HTTPS guide, screenshots

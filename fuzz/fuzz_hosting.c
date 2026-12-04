@@ -1,8 +1,7 @@
 // Fuzzer da Hospedagem (libFuzzer): parser do cabeçalho do painel, cookie de sessão, query/corpo (fget) e o proxy contador,
 // que reescreve a requisição do visitante antes de mandar ao app. Além de erros de memória, confere uma propriedade de segurança:
 // o cookie de sessão do painel (hl) NUNCA chega ao app, qualquer que seja a mistura de outros cookies que o navegador mande.
-#define HOSTING_NO_MAIN
-#include "../hosting/hosting.c"
+#include "../hosting/hosting.h" // ligado aos módulos da Hospedagem, menos o main.c (ver Makefile)
 
 #define TOKEN "0123456789abcdef0123456789abcdef"
 // confere `up` (requisição para o app): nenhuma linha Cookie: pode carregar o par hl=TOKEN

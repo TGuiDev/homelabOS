@@ -18,7 +18,7 @@ diag() { # estado completo quando algo falha: ajuda a achar corrida em vez de ad
 }
 check() { if eval "$2"; then ok "$1"; else bad "$1  ($2)"; [ -n "${DIAG:-}" ] && diag; fi; }
 
-gcc -O2 -Wall -Wextra -Wno-format-truncation -pthread -o "$T/hosting" hosting.c || { echo "compilação falhou"; exit 1; }
+gcc -O2 -Wall -Wextra -Wno-format-truncation -pthread -o "$T/hosting" *.c || { echo "compilação falhou"; exit 1; }
 
 # painel falso: /api/me devolve o usuário conforme o cookie
 cat > "$T/dash.py" <<'EOF'
