@@ -201,6 +201,23 @@
           <div class="card-h"><span>Últimos 31 dias</span><span class="muted small" id="days-note"></span></div>
           <div class="days" id="days"></div>
         </article>
+        <article class="card full reveal">
+          <div class="card-h"><span>Tendência</span>
+            <div class="seg" id="tr-range" role="group" aria-label="Período da tendência">
+              <button data-r="1d" class="on">24 h</button><button data-r="7d">7 dias</button><button data-r="30d">30 dias</button>
+            </div>
+          </div>
+          <div class="trend-grid">
+            <div><div class="tr-h"><span>Potência</span><b id="tr-w-s">—</b></div><div class="chart-wrap"><canvas id="t-w"></canvas></div></div>
+            <div><div class="tr-h"><span>Processador</span><b id="tr-cpu-s">—</b></div><div class="chart-wrap"><canvas id="t-cpu"></canvas></div></div>
+            <div><div class="tr-h"><span>Temperatura</span><b id="tr-temp-s">—</b></div><div class="chart-wrap"><canvas id="t-temp"></canvas></div></div>
+          </div>
+          <p class="muted small" id="tr-note">Linha cheia: média. Linha tracejada: pico. Guardado por 30 dias em <code>data/trend.bin</code>.</p>
+        </article>
+        <article class="card full reveal">
+          <div class="card-h"><span>Custo por mês</span><span class="muted small" id="months-note"></span></div>
+          <div class="days months" id="months"></div>
+        </article>
       </div>
     </section>
 

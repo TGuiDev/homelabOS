@@ -197,8 +197,17 @@ canvas { display: block; width: 100%; height: 100%; }
 
 .days { display: flex; align-items: flex-end; gap: 5px; height: 190px; padding-top: 10px; }
 .day { position: relative; flex: 1; min-width: 0; height: 100%; display: flex; align-items: flex-end; }
-.day i { display: block; width: 100%; min-height: 2px; border-radius: 4px 4px 1px 1px; background: var(--t3); transform-origin: bottom; transform: scaleY(0); transition: transform .8s var(--ease-out), background-color .15s; }
+.day i { display: block; width: 100%; height: 100%; min-height: 2px; border-radius: 4px 4px 1px 1px; background: var(--t3); transform-origin: bottom; transform: scaleY(0); transition: transform .8s var(--ease-out), background-color .15s; }
 .day.today i { background: var(--t1); }
+.months { height: 170px; padding-bottom: 22px; }
+.months .day span { position: absolute; top: 100%; left: 0; right: 0; margin-top: 6px; text-align: center; font-size: 11.5px; color: var(--t3); white-space: nowrap; }
+.months .day.today span { color: var(--t2); }
+.months .day i.proj { position: absolute; bottom: 0; left: 0; background: none; border: 1px dashed var(--t3); border-bottom: 0; }
+.trend-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+.trend-grid .chart-wrap { height: 170px; margin-top: 6px; }
+.tr-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; color: var(--t2); font-size: 13px; }
+.tr-h b { color: var(--t1); font-weight: 600; font-variant-numeric: tabular-nums; }
+@media (max-width: 980px) { .trend-grid { grid-template-columns: 1fr; } }
 .day .tip { top: auto; bottom: 100%; left: 50%; transform: translateX(-50%); margin-bottom: 6px; }
 @media (hover: hover) and (pointer: fine) {
   .day:hover i { background: var(--t1); }

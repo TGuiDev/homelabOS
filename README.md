@@ -2,8 +2,8 @@
 
 A tiny, dependency-free control panel for a home server, written in C. Two programs, no frameworks, no database, no JavaScript build step.
 
-- **homelabOS**: live CPU / memory / temperature / network / power metrics (with electricity cost), a file manager for a shared folder, a shortcuts launcher, and a login with optional two-factor (TOTP) and an optional second "manager" account. Logins, deploys, deletions and other changes go to an audit log shown in the panel.
-- **Hosting** (`hosting/`): a self-hosted app platform in the spirit of Dokploy. Deploy from GitHub (webhook or polling) or by uploading a zip/tar.gz, run as a container (Podman, rootless) or a sandboxed process, attach PostgreSQL/MariaDB databases, publish through a Cloudflare Tunnel, and see visitor statistics without storing IPs.
+- **homelabOS**: live CPU / memory / temperature / network / power metrics (with electricity cost), 30-day trend charts of power, CPU and temperature kept in a fixed-size ring file (`data/trend.bin`, ~310 KB) plus the energy cost of each month, a file manager for a shared folder, a shortcuts launcher, and a login with optional two-factor (TOTP) and an optional second "manager" account. Logins, deploys, deletions and other changes go to an audit log shown in the panel.
+- **Hosting** (`hosting/`): a self-hosted app platform in the spirit of Dokploy. Deploy from GitHub (webhook or polling) or by uploading a zip/tar.gz with zero downtime (health-checked swap) and one-click rollback to the last 3 releases, follow build and app logs live (SSE), run as a container (Podman, rootless) or a sandboxed process, attach PostgreSQL/MariaDB databases, publish through a Cloudflare Tunnel, and see visitor statistics without storing IPs.
 
 > The UI is in Brazilian Portuguese. The code comments are too. Issues and PRs in English or Portuguese are welcome.
 

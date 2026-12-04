@@ -44,6 +44,22 @@ check "sem senha + bind fora do loopback => recusa subir" '! timeout 3 "$T/homel
 # gestor: a senha só nasce pelo terminal do servidor
 check "--manager-password grava a senha do gestor (0600, PBKDF2)" 'printf "senha-do-beto\n" | "$T/homelabos" -c "$T/homelab.conf" --manager-password 2>/dev/null; [ "$(stat -c %a "$T/data/beto.pw")" = 600 ] && grep -q "^pbkdf2\\$" "$T/data/beto.pw"'
 
+# histórico de 30 dias: semeia trend.bin e state.txt antes de subir o servidor (formato: cabeçalho + 8640 x {u32 t; u16 n, nt; 7 floats})
+python3 - "$T/data" <<'PY'
+import struct, time, json, sys
+d = sys.argv[1]; now = int(time.time()); N, ST = 8640, 300
+f = bytearray(b"homelabOS-trnd1\0" + bytes(N * 36))
+def put(t, cpu, cpum, temp, tempm, w, wm, wh, n=300, nt=300):
+    o = 16 + (t // ST) % N * 36; f[o:o + 36] = struct.pack("<IHH7f", t, n, nt, cpu, cpum, temp, tempm, w, wm, wh)
+h1 = (now - 3600) // ST * ST; put(h1, 42, 90, 55, 61, 20, 35, 1.667)                  # 1 h atrás
+hh = (now - 2 * 86400) // 3600 * 3600; put(hh, 10, 50, 40, 44, 10, 12, 0.833); put(hh + 300, 30, 70, 50, 58, 30, 40, 2.5, nt=0)  # 2 dias: mesma hora
+t10 = (now - 10 * 86400) // 7200 * 7200; put(t10, 55, 60, 45, 47, 25, 26, 2.0)         # 10 dias
+t31 = (now - 31 * 86400) // ST * ST; put(t31, 99, 99, 99, 99, 99, 99, 9.0)             # 31 dias: já passou do prazo
+open(d + "/trend.bin", "wb").write(f)
+json.dump({"h1": h1, "hh": hh, "t10": t10, "t31": t31}, open(d + "/../seed.json", "w"))
+open(d + "/state.txt", "w").write("price 1.0000\nsince 2026-10-30\nday 2026-10-30 1.5\nday 2026-10-31 2.5\nday 2026-11-01 3.25\nday 2026-11-02 0.75\n")
+PY
+
 srv() { "$T/homelabos" -c "$T/homelab.conf" 2>>"$T/$1" & SRV=$!; sleep 1; }
 srv err.log
 H=(-H "X-Requested-With: homelabos")
@@ -122,6 +138,15 @@ check "2FA: desligar com senha + código válido funciona" '[ "$(pcode ana /api/
 check "2FA: com a ativação parada no meio (sem enable), o login segue só com senha" 'post ana /api/2fa/begin "{\"password\":\"senha-do-admin\"}" >/dev/null; [ "$(login ana senha-do-admin)" = 200 ]'
 
 # auditoria
+# ---- histórico de 30 dias ----
+TRQ() { get ana "/api/trend?range=$1" | python3 -c "import sys,json; j=json.load(sys.stdin); s=json.load(open('$T/seed.json')); at=lambda k,t: j[k][(t-j['t0'])//j['step']]; $2"; }
+check "histórico: arquivo circular de tamanho fixo (30 dias de 5 min) e 0600" '[ "$(stat -c %s "$T/data/trend.bin")" = $((16 + 8640 * 36)) ] && [ "$(stat -c %a "$T/data/trend.bin")" = 600 ]'
+check "histórico 24 h: 288 pontos de 5 min, o intervalo atual já vem da memória" 'TRQ 1d "assert j[\"step\"]==300 and j[\"n\"]==288 and all(len(j[k])==288 for k in (\"cpu\",\"cpum\",\"temp\",\"tempm\",\"w\",\"wm\",\"kwh\")); assert j[\"cpu\"][-1] is not None and j[\"w\"][-1] > 0"'
+check "histórico 24 h: o ponto de 1 h atrás tem média, máximo e kWh gravados; ponto sem medição é null" 'TRQ 1d "assert at(\"cpu\",s[\"h1\"])==42 and at(\"cpum\",s[\"h1\"])==90 and at(\"tempm\",s[\"h1\"])==61 and abs(at(\"kwh\",s[\"h1\"])-0.001667)<1e-5; assert at(\"cpu\",s[\"h1\"]-3600) is None"'
+check "histórico 7 dias: pontos de 1 h somam kWh e ponderam médias (temperatura só onde houve sensor)" 'TRQ 7d "assert j[\"n\"]==168 and j[\"step\"]==3600; t=s[\"hh\"]; assert at(\"cpu\",t)==20 and at(\"cpum\",t)==70 and at(\"temp\",t)==40 and at(\"tempm\",t)==44 and at(\"w\",t)==20 and abs(at(\"kwh\",t)-0.003333)<1e-5"'
+check "histórico 30 dias: pontos de 2 h; 10 dias atrás aparece, 31 dias atrás não" 'TRQ 30d "assert j[\"n\"]==360 and j[\"step\"]==7200 and at(\"cpu\",s[\"t10\"])==55 and 99 not in j[\"cpu\"] and 99 not in j[\"cpum\"]"'
+check "histórico: consumo por mês a partir dos totais diários, com o preço do kWh" 'TRQ 30d "m={x[\"m\"]:x[\"k\"] for x in j[\"months\"]}; assert abs(m[\"2026-10\"]-4)<1e-6 and m[\"2026-11\"]>=4 and j[\"price\"]==1"'
+check "histórico: gestor também vê; sem sessão => 401" 'get beto "/api/trend?range=7d" | grep -q "\"step\":3600" && [ "$(curl -s -o /dev/null -w %{http_code} "$BASE/api/trend")" = 401 ]'
 check "auditoria: arquivo 0600 com login, falha de login, 2FA, upload e convite" '[ "$(stat -c %a "$T/data/audit.log")" = 600 ] && for a in login login-falhou 2fa-ligado 2fa-desligado arquivo-enviado convite-armado primeiro-acesso; do grep -q "	$a	" "$T/data/audit.log" || { echo "falta $a"; exit 1; }; done'
 check "auditoria: /api/audit (admin) devolve JSON, mais recente primeiro" 'get ana "/api/audit?n=5" | python3 -c "import sys,json; e=json.load(sys.stdin)[\"entries\"]; assert len(e)==5 and e[0][\"ts\"]>=e[-1][\"ts\"] and all(k in e[0] for k in (\"user\",\"ip\",\"action\",\"detail\"))"'
 check "auditoria: gestor não lê o log" '[ "$(code beto /api/audit)" = 403 ]'
@@ -133,6 +158,7 @@ check "auditoria: exclusão e renomeação de arquivo registradas com o caminho"
 check "sem trust_proxy, X-Forwarded-For é ignorado (o IP é o da conexão)" 'curl -s -o /dev/null -H "X-Forwarded-For: 6.6.6.6" "${H[@]}" --data "{\"user\":\"proxyteste1\",\"password\":\"y\"}" $BASE/api/login; grep "proxyteste1" "$T/data/audit.log" | grep -q "	127.0.0.1	"'
 check "X-Forwarded-Proto: https vindo do loopback => cookie Secure" 'curl -s -D - -o /dev/null -H "X-Forwarded-Proto: https" "${H[@]}" --data "{\"user\":\"beto\",\"password\":\"senha-do-beto\"}" $BASE/api/login | grep -qi "^set-cookie: hl=.*; Secure"'
 kill $SRV; sleep 1
+check "histórico: ao desligar, o intervalo em andamento vai para o disco" 'python3 -c "import struct,time,sys; f=open(\"$T/data/trend.bin\",\"rb\").read(); now=time.time(); sys.exit(0 if any(0<=now-struct.unpack_from(\"<IHH\",f,16+i*36)[0]<900 and struct.unpack_from(\"<IHH\",f,16+i*36)[1]>0 for i in range(8640)) else 1)"'
 printf 'secure_cookie=1\ntrust_proxy=1\n' >> "$T/homelab.conf"
 srv err3.log
 check "trust_proxy=1: o IP é o ÚLTIMO do X-Forwarded-For (o que o proxy viu), não o que o cliente inventou" 'curl -s -o /dev/null -H "X-Forwarded-For: 6.6.6.6, 203.0.113.7" "${H[@]}" --data "{\"user\":\"proxyteste2\",\"password\":\"y\"}" $BASE/api/login; grep "proxyteste2" "$T/data/audit.log" | grep -q "	203.0.113.7	"'

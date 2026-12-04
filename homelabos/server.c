@@ -418,6 +418,55 @@ static void add_energy(double kwh) {
     days[ndays - 1].k += kwh;
 }
 
+/* ---------- histórico de 30 dias (arquivo circular) ----------
+   data/trend.bin: cabeçalho de 16 bytes + 8640 posições de 5 min (30 dias, ~310 KB, tamanho fixo, nunca cresce). A posição de um
+   instante t é (t / 300) % 8640 e guarda o início do seu intervalo: posição vazia ou de mais de 30 dias atrás se reconhece sozinha.
+   O intervalo em andamento fica na memória (somas) e vai para o disco a cada minuto, ao virar e ao desligar. */
+#define TR_STEP 300
+#define TR_N (30 * 24 * 3600 / TR_STEP)
+#define TR_HDR 16
+typedef struct { uint32_t t; uint16_t n, nt; float cpu, cpum, temp, tempm, w, wm, wh; } tr_slot; // médias, máximos e Wh do intervalo
+static int tr_fd = -1;
+static struct { uint32_t t; int n, nt; double cpu, cpum, temp, tempm, w, wm, wh; } tr_cur; // protegido por mx
+static const char TR_MAGIC[TR_HDR] = "homelabOS-trnd1";
+
+static off_t tr_off(uint32_t t) { return TR_HDR + (off_t)((t / TR_STEP) % TR_N) * (off_t)sizeof(tr_slot); }
+static void tr_open(void) {
+    char p[PATH_MAX]; state_path(p, sizeof p, "trend.bin");
+    int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) { fprintf(stderr, "histórico de 30 dias desligado: %s: %s\n", p, strerror(errno)); return; }
+    char h[TR_HDR]; struct stat st;
+    off_t want = TR_HDR + (off_t)TR_N * (off_t)sizeof(tr_slot);
+    if (fstat(fd, &st) || st.st_size != want || pread(fd, h, TR_HDR, 0) != TR_HDR || memcmp(h, TR_MAGIC, TR_HDR)) { // novo ou de outro formato: zera
+        if (ftruncate(fd, 0) || ftruncate(fd, want) || pwrite(fd, TR_MAGIC, TR_HDR, 0) != TR_HDR) { fprintf(stderr, "histórico de 30 dias desligado: %s: %s\n", p, strerror(errno)); close(fd); return; }
+    }
+    if (fchmod(fd, 0600)) { /* dono diferente: segue com o que tem */ }
+    tr_fd = fd;
+}
+static void tr_flush(void) { // chamar com mx travado
+    if (tr_fd < 0 || !tr_cur.n) return;
+    tr_slot s = {tr_cur.t, (uint16_t)tr_cur.n, (uint16_t)tr_cur.nt, tr_cur.cpu / tr_cur.n, tr_cur.cpum, tr_cur.nt ? tr_cur.temp / tr_cur.nt : 0, tr_cur.tempm,
+                 tr_cur.w / tr_cur.n, tr_cur.wm, tr_cur.wh};
+    if (pwrite(tr_fd, &s, sizeof s, tr_off(s.t)) != (ssize_t)sizeof s) { /* disco cheio: o próximo minuto tenta de novo */ }
+}
+static void tr_add(time_t now, double cpu, double temp, double w, double dt) { // chamar com mx travado; uma amostra por segundo
+    uint32_t b = (uint32_t)(now - now % TR_STEP);
+    if (tr_cur.t != b) {
+        tr_flush();
+        memset(&tr_cur, 0, sizeof tr_cur); tr_cur.t = b;
+        tr_slot s;
+        if (tr_fd >= 0 && pread(tr_fd, &s, sizeof s, tr_off(b)) == (ssize_t)sizeof s && s.t == b && s.n) { // reiniciou no meio do intervalo: continua
+            tr_cur.n = s.n; tr_cur.nt = s.nt; tr_cur.cpu = (double)s.cpu * s.n; tr_cur.cpum = s.cpum; tr_cur.temp = (double)s.temp * s.nt;
+            tr_cur.tempm = s.tempm; tr_cur.w = (double)s.w * s.n; tr_cur.wm = s.wm; tr_cur.wh = s.wh;
+        }
+    }
+    if (tr_cur.n >= 60000) return; // relógio parado: não estoura o contador de 16 bits
+    tr_cur.n++; tr_cur.cpu += cpu; if (cpu > tr_cur.cpum) tr_cur.cpum = cpu;
+    if (temp > 0) { tr_cur.nt++; tr_cur.temp += temp; if (temp > tr_cur.tempm) tr_cur.tempm = temp; }
+    tr_cur.w += w; if (w > tr_cur.wm) tr_cur.wm = w;
+    tr_cur.wh += w * dt / 3600;
+}
+
 static void *sampler(void *arg) {
     (void)arg;
     char temp_path[PATH_MAX] = "", nvme_path[PATH_MAX] = "";
@@ -446,6 +495,7 @@ static void *sampler(void *arg) {
         fclose(of);
     }
 
+    tr_open();
     unsigned long long pb[NCPU_MAX], pt[NCPU_MAX];
     int first = 1, ncpu = 0, tick = 0;
     double prx = 0, ptx = 0;
@@ -459,7 +509,7 @@ static void *sampler(void *arg) {
         struct timespec nowt; clock_gettime(CLOCK_MONOTONIC, &nowt);
         double dt = (nowt.tv_sec - last.tv_sec) + (nowt.tv_nsec - last.tv_nsec) / 1e9;
         last = nowt;
-        if (quit) { pthread_mutex_lock(&mx); state_save(); pthread_mutex_unlock(&mx); exit(0); }
+        if (quit) { pthread_mutex_lock(&mx); state_save(); tr_flush(); pthread_mutex_unlock(&mx); exit(0); }
 
         /* cpu */
         double cores[NCPU_MAX], cpu_total = 0;
@@ -531,10 +581,11 @@ static void *sampler(void *arg) {
             rapl_prev = cur;
         }
         if (!w) w = cfg.idle_w + (cfg.max_w - cfg.idle_w) * cpu_total / 100.0;
+        int first_dt = first;
         if (!first) { pthread_mutex_lock(&mx); add_energy(w * dt / 3.6e6); pthread_mutex_unlock(&mx); }
 
         if (tick % 10 == 0) scan_disks();
-        if (tick % 60 == 59) { pthread_mutex_lock(&mx); state_save(); pthread_mutex_unlock(&mx); }
+        if (tick % 60 == 59) { pthread_mutex_lock(&mx); state_save(); tr_flush(); pthread_mutex_unlock(&mx); }
         tick++; first = 0;
 
         /* uptime / load */
@@ -572,6 +623,7 @@ static void *sampler(void *arg) {
         if (b.n < sizeof snap) memcpy(snap, b.p, b.n + 1);
         free(b.p);
 
+        tr_add(now, cpu_total, temp, w, first_dt ? 0 : dt);
         h_cpu[hhead] = cpu_total; h_temp[hhead] = temp; h_w[hhead] = w; h_rx[hhead] = rxr; h_tx[hhead] = txr;
         h_mem[hhead] = mt ? 100.0 * (mt - ma) / mt : 0;
         hhead = (hhead + 1) % HN; if (hcount < HN) hcount++;
@@ -1123,6 +1175,63 @@ static void history(int c) {
     reply(c, 200, "application/json", b.p, b.n, NULL);
     free(b.p);
 }
+/* GET /api/trend?range=1d|7d|30d: médias, máximos e kWh por ponto (5 min, 1 h ou 2 h), null onde não houve medição,
+   e o consumo de cada mês (dos totais diários, que guardam os últimos 400 dias) */
+static void trend(int c, const char *q) {
+    char r[8] = ""; qget(q, "range", r, sizeof r);
+    int step = !strcmp(r, "30d") ? 7200 : !strcmp(r, "7d") ? 3600 : 300, cnt = !strcmp(r, "30d") ? 360 : !strcmp(r, "7d") ? 168 : 288;
+    size_t fsz = (size_t)TR_N * sizeof(tr_slot);
+    tr_slot *all = calloc(TR_N, sizeof(tr_slot));
+    if (!all) { jerr(c, 500, "sem memória"); return; }
+    if (tr_fd >= 0 && pread(tr_fd, all, fsz, TR_HDR) != (ssize_t)fsz) memset(all, 0, fsz);
+    pthread_mutex_lock(&mx);
+    if (tr_cur.n) { // o intervalo em andamento vem da memória
+        tr_slot *s = &all[(tr_cur.t / TR_STEP) % TR_N];
+        *s = (tr_slot){tr_cur.t, (uint16_t)tr_cur.n, (uint16_t)tr_cur.nt, tr_cur.cpu / tr_cur.n, tr_cur.cpum, tr_cur.nt ? tr_cur.temp / tr_cur.nt : 0,
+                       tr_cur.tempm, tr_cur.w / tr_cur.n, tr_cur.wm, tr_cur.wh};
+    }
+    time_t now = time(NULL);
+    sb m = {0}; char last[8] = ""; double mk = 0; int nm = 0; // meses, mais antigo primeiro
+    for (int i = 0; i <= ndays; i++) {
+        if (i == ndays || (last[0] && strncmp(days[i].d, last, 7))) {
+            if (last[0]) { sb_f(&m, "%s{\"m\":\"%s\",\"k\":%.4f}", nm ? "," : "", last, mk); nm++; }
+            if (i == ndays) break;
+            mk = 0;
+        }
+        snprintf(last, sizeof last, "%.7s", days[i].d); mk += days[i].k;
+    }
+    double pr = price;
+    pthread_mutex_unlock(&mx);
+
+    long end = (long)(now - now % step), t0 = end - (long)(cnt - 1) * step;
+    sb o[7] = {{0}}; // cpu cpum temp tempm w wm kwh
+    for (int i = 0; i < cnt; i++) {
+        long ps = t0 + (long)i * step;
+        double n = 0, nt = 0, cpu = 0, cpum = 0, temp = 0, tempm = 0, w = 0, wm = 0, wh = 0;
+        for (long t = ps; t < ps + step; t += TR_STEP) {
+            if (t <= (long)now - (long)TR_N * TR_STEP) continue; // mais velho que 30 dias: a posição já é de outro intervalo
+            const tr_slot *s = &all[((uint32_t)t / TR_STEP) % TR_N];
+            if (s->t != (uint32_t)t || !s->n) continue;
+            n += s->n; cpu += (double)s->cpu * s->n; if (s->cpum > cpum) cpum = s->cpum;
+            if (s->nt) { nt += s->nt; temp += (double)s->temp * s->nt; if (s->tempm > tempm) tempm = s->tempm; }
+            w += (double)s->w * s->n; if (s->wm > wm) wm = s->wm; wh += s->wh;
+        }
+        const char *sep = i ? "," : "";
+        if (!n) { for (int k = 0; k < 7; k++) sb_f(&o[k], "%snull", sep); continue; }
+        sb_f(&o[0], "%s%.1f", sep, cpu / n); sb_f(&o[1], "%s%.1f", sep, cpum);
+        if (nt) { sb_f(&o[2], "%s%.1f", sep, temp / nt); sb_f(&o[3], "%s%.1f", sep, tempm); }
+        else { sb_f(&o[2], "%snull", sep); sb_f(&o[3], "%snull", sep); }
+        sb_f(&o[4], "%s%.2f", sep, w / n); sb_f(&o[5], "%s%.1f", sep, wm); sb_f(&o[6], "%s%.5f", sep, wh / 1000);
+    }
+    free(all);
+    static const char *nm_[7] = {"cpu", "cpum", "temp", "tempm", "w", "wm", "kwh"};
+    sb b = {0};
+    sb_f(&b, "{\"step\":%d,\"t0\":%ld,\"n\":%d,\"price\":%.4f,\"keep\":%d", step, t0, cnt, pr, TR_N * TR_STEP / 86400);
+    for (int k = 0; k < 7; k++) { sb_f(&b, ",\"%s\":[", nm_[k]); if (o[k].n) sb_add(&b, o[k].p, o[k].n); sb_add(&b, "]", 1); free(o[k].p); }
+    sb_add(&b, ",\"months\":[", 11); if (m.n) sb_add(&b, m.p, m.n); sb_add(&b, "]}", 2); free(m.p);
+    reply(c, 200, "application/json", b.p, b.n, NULL);
+    free(b.p);
+}
 static int read_body(int c, Req *rq, char *out, size_t cap) {
     if (rq->clen <= 0 || (size_t)rq->clen >= cap) return -1;
     size_t have = rq->extra_len < (size_t)rq->clen ? rq->extra_len : (size_t)rq->clen;
@@ -1300,6 +1409,7 @@ static void route(int c, Req *rq) {
     if (!strcmp(p, "/api/metrics")) { char b[sizeof snap]; snap_copy(b, sizeof b); reply(c, 200, "application/json", b, strlen(b), NULL); return; }
     if (!strcmp(p, "/api/stream")) { sse(c); return; }
     if (!strcmp(p, "/api/history")) { history(c); return; }
+    if (!strcmp(p, "/api/trend")) { trend(c, rq->query); return; }
     if (!strcmp(p, "/api/settings") && post) {
         char body[128];
         if (read_body(c, rq, body, sizeof body)) { jerr(c, 400, "pedido inválido"); return; }

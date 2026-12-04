@@ -342,6 +342,7 @@ $$("[data-price]").forEach((inp) => {
       const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ price: v }) });
       if (!r.ok) throw 0;
       if (S) { S.en.price = v; costs(S); renderDays(); }
+      if (TR) { TR.price = v; trSummary(); renderMonths(); }
       toast("Valor do kWh salvo");
     } catch { toast("Não foi possível salvar o valor do kWh"); }
   });
@@ -431,6 +432,126 @@ for (const [id, op, t] of [["#pw-reboot", "reboot", { title: "Reiniciar o servid
   });
 }
 
+/* ---------- tendência (30 dias, /api/trend) e custo por mês ---------- */
+let TR = null, trRange = "1d", trBusy = false, trAt = 0;
+class TrendChart {
+  constructor(id, o) {
+    this.cv = $(id); this.ctx = this.cv.getContext("2d"); this.o = o; this.hover = null; this.dirty = true;
+    this.tip = h("div", { class: "tip" }); this.cv.parentElement.append(this.tip);
+    new ResizeObserver(() => { this.size(); this.draw(); }).observe(this.cv);
+    this.cv.addEventListener("pointermove", (e) => { this.hover = e.clientX - this.cv.getBoundingClientRect().left; this.draw(); });
+    this.cv.addEventListener("pointerleave", () => { this.hover = null; this.tip.style.opacity = 0; this.draw(); });
+  }
+  size() {
+    const r = this.cv.getBoundingClientRect(), d = devicePixelRatio || 1;
+    this.W = r.width; this.Hh = r.height; this.cv.width = Math.round(r.width * d); this.cv.height = Math.round(r.height * d);
+    this.ctx.setTransform(d, 0, 0, d, 0, 0);
+  }
+  draw() {
+    const { ctx, o } = this, W = this.W, Hh = this.Hh;
+    if (!W || !TR) return;
+    ctx.clearRect(0, 0, W, Hh);
+    const avg = TR[o.k], peak = TR[o.k + o.m], n = avg.length, vals = [...avg, ...peak].filter((v) => v != null);
+    if (!vals.length) { ctx.fillStyle = TXT; ctx.font = '12px "Geist", system-ui, sans-serif'; ctx.textBaseline = "middle"; ctx.fillText("Sem medições neste período ainda", 8, Hh / 2); return; }
+    let lo = o.zero ? 0 : Math.floor(Math.min(...vals) - 3), hi = o.max || nice(Math.max(...vals) * 1.12 || 1);
+    if (!o.zero && !o.max) hi = Math.ceil(Math.max(...vals) + 3);
+    const pt = 14, pb = 20, x = (i) => (i / (n - 1)) * W, y = (v) => pt + (1 - (v - lo) / (hi - lo || 1)) * (Hh - pt - pb);
+    ctx.font = '11px "Geist", system-ui, sans-serif'; ctx.textBaseline = "bottom";
+    for (let g = 0; g <= 3; g++) {
+      const v = lo + ((hi - lo) * g) / 3, yy = Math.round(y(v)) + 0.5;
+      ctx.strokeStyle = GRID; ctx.lineWidth = 1; ctx.setLineDash(g ? [3, 5] : []);
+      ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(W, yy); ctx.stroke(); ctx.fillStyle = TXT; ctx.fillText(o.axis(v), 8, yy - 3);
+    }
+    ctx.setLineDash([]); ctx.textBaseline = "top";
+    const ticks = trRange === "1d" ? 4 : trRange === "7d" ? 7 : 5;
+    for (let t = 0; t <= ticks; t++) { // datas embaixo
+      const i = Math.round((t / ticks) * (n - 1)), lbl = trLabel(TR.t0 + i * TR.step, true), tw = ctx.measureText(lbl).width;
+      ctx.fillStyle = TXT; ctx.fillText(lbl, Math.max(0, Math.min(W - tw, x(i) - tw / 2)), Hh - pb + 6);
+    }
+    const line = (a, dash, color, fill) => { // trechos sem medição ficam em branco
+      ctx.setLineDash(dash); ctx.strokeStyle = color; ctx.lineWidth = dash.length ? 1 : 1.8; ctx.lineJoin = "round";
+      let run = [];
+      const flush = () => {
+        if (!run.length) return;
+        ctx.beginPath(); run.forEach(([i, v], j) => (j ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))));
+        if (run.length === 1) ctx.lineTo(x(run[0][0]) + 1, y(run[0][1]));
+        ctx.stroke();
+        if (fill) {
+          ctx.lineTo(x(run[run.length - 1][0]), Hh - pb); ctx.lineTo(x(run[0][0]), Hh - pb); ctx.closePath();
+          const g = ctx.createLinearGradient(0, pt, 0, Hh - pb); g.addColorStop(0, "rgba(255,255,255,.14)"); g.addColorStop(1, "rgba(255,255,255,0)");
+          ctx.fillStyle = g; ctx.fill();
+        }
+        run = [];
+      };
+      a.forEach((v, i) => (v == null ? flush() : run.push([i, v]))); flush(); ctx.setLineDash([]);
+    };
+    line(peak, [3, 4], C2, false); line(avg, [], C1, true);
+    if (this.hover != null) {
+      const i = Math.max(0, Math.min(n - 1, Math.round((this.hover / W) * (n - 1)))), xx = Math.round(x(i)) + 0.5;
+      ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(xx, 0); ctx.lineTo(xx, Hh - pb); ctx.stroke();
+      if (avg[i] != null) { ctx.fillStyle = "#000"; ctx.strokeStyle = C1; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(xx, y(avg[i]), 4, 0, 7); ctx.fill(); ctx.stroke(); }
+      this.tip.replaceChildren(...(avg[i] == null ? [h("div", {}, "Sem medição")] : [h("div", {}, `Média ${o.fmt(avg[i])}`), h("div", {}, `Pico ${o.fmt(peak[i])}`)]),
+        ...(o.k === "w" && TR.kwh[i] != null ? [h("div", {}, `${nf3.format(TR.kwh[i])} kWh · ${money(TR.kwh[i] * TR.price)}`)] : []),
+        h("small", {}, trLabel(TR.t0 + i * TR.step, false)));
+      const tw = this.tip.offsetWidth; this.tip.style.transform = `translate(${Math.max(4, Math.min(W - tw - 4, xx - tw / 2))}px, 6px)`; this.tip.style.opacity = 1;
+    }
+  }
+}
+function trLabel(ts, short) {
+  const d = new Date(ts * 1000), p = (v) => String(v).padStart(2, "0"), hm = `${p(d.getHours())}:${p(d.getMinutes())}`, dm = `${p(d.getDate())}/${p(d.getMonth() + 1)}`;
+  if (short) return trRange === "1d" ? hm : dm;
+  const e = new Date((ts + TR.step) * 1000);
+  return `${dm} ${hm}–${p(e.getHours())}:${p(e.getMinutes())}`;
+}
+const trCharts = [
+  new TrendChart("#t-w", { k: "w", m: "m", zero: true, axis: (v) => `${nf0.format(v)} W`, fmt: fW }),
+  new TrendChart("#t-cpu", { k: "cpu", m: "m", max: 100, zero: true, axis: (v) => `${nf0.format(v)}%`, fmt: (v) => `${nf1.format(v)}%` }),
+  new TrendChart("#t-temp", { k: "temp", m: "m", axis: (v) => `${nf0.format(v)} °C`, fmt: (v) => `${nf1.format(v)} °C` }),
+];
+function trSummary() {
+  const mean = (a) => { const v = a.filter((x) => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
+  const peak = (a) => { const v = a.filter((x) => x != null); return v.length ? Math.max(...v) : null; };
+  const kwh = TR.kwh.reduce((s, x) => s + (x || 0), 0), w = mean(TR.w), c = mean(TR.cpu), t = peak(TR.tempm);
+  $("#tr-w-s").textContent = w == null ? "—" : `média ${fW(w)} · ${money(kwh * TR.price)}`;
+  $("#tr-cpu-s").textContent = c == null ? "—" : `média ${nf0.format(c)}% · pico ${nf0.format(peak(TR.cpum))}%`;
+  $("#tr-temp-s").textContent = t == null ? "—" : `média ${nf0.format(mean(TR.temp))} °C · pico ${nf0.format(t)} °C`;
+}
+function renderMonths() {
+  const box = $("#months"), ms = TR.months.slice(-12);
+  if (!ms.length) { box.replaceChildren(h("div", { class: "muted small" }, "Ainda sem um dia completo de medição.")); $("#months-note").textContent = ""; return; }
+  const now = new Date(), cur = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate(), el = (now - new Date(now.getFullYear(), now.getMonth(), 1)) / 86400000;
+  const proj = (k) => (el > 0.5 ? (k / el) * dim : k); // projeção do mês corrente pelo ritmo até agora
+  const mx = Math.max(...ms.map((m) => (m.m === cur ? proj(m.k) : m.k)), 0.001), MES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+  box.replaceChildren(...ms.map((m) => {
+    const [y, mo] = m.m.split("-"), isCur = m.m === cur, lbl = `${MES[+mo - 1]}${y.slice(2) !== String(now.getFullYear()).slice(2) ? "/" + y.slice(2) : ""}`;
+    const bar = h("i"), d = h("div", { class: "day" + (isCur ? " today" : "") }, ...(isCur ? [h("i", { class: "proj" })] : []), bar, h("span", {}, lbl),
+      h("div", { class: "tip" }, `${MES[+mo - 1]}/${y}`, h("small", {}, `${money(m.k * TR.price)} · ${nf1.format(m.k)} kWh`), ...(isCur ? [h("small", {}, `projeção ${money(proj(m.k) * TR.price)}`)] : [])));
+    d.dataset.h = m.k / mx; if (isCur) d.dataset.p = proj(m.k) / mx;
+    return d;
+  }));
+  requestAnimationFrame(() => requestAnimationFrame(() => $$(".day", box).forEach((d) => {
+    $("i:not(.proj)", d).style.transform = `scaleY(${d.dataset.h})`;
+    const p = $("i.proj", d); if (p) { p.style.height = `${d.dataset.p * 100}%`; p.style.width = "100%"; p.style.transform = "none"; }
+  })));
+  const tot = ms.reduce((s, m) => s + m.k, 0);
+  $("#months-note").textContent = `${ms.length} ${ms.length === 1 ? "mês" : "meses"} · ${money(tot * TR.price)} no total`;
+}
+async function loadTrend(force) {
+  if (trBusy || (!force && Date.now() - trAt < 60000 && TR && TR.range === trRange)) return;
+  trBusy = true;
+  try {
+    const r = await api(`/api/trend?range=${trRange}`); if (!r.ok) return;
+    TR = await r.json(); TR.range = trRange; trAt = Date.now();
+    trCharts.forEach((c) => c.draw()); trSummary(); renderMonths();
+  } catch { /* tenta de novo na próxima vez */ } finally { trBusy = false; }
+}
+$("#tr-range").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  $$("button", $("#tr-range")).forEach((x) => x.classList.toggle("on", x === b)); trRange = b.dataset.r; loadTrend(true);
+});
+setInterval(() => { if (!document.hidden && !$("#v-energia").hidden) loadTrend(true); }, 300000);
+
 /* ---------- rotas ---------- */
 const TITLES = { geral: "Visão geral", energia: "Energia", sistema: "Sistema", arquivos: "Arquivos", atalhos: "Atalhos", atividade: "Atividade" };
 const seen = new Set();
@@ -447,7 +568,7 @@ function route() {
   }
   charts.forEach((c) => { c.dirty = true; c.hi = null; if (c.cv.closest("#v-" + v)) c.intro = performance.now(); });
   if (v === "arquivos") loadDir(cwd);
-  if (v === "energia") loadHistory().catch(() => {});
+  if (v === "energia") { loadHistory().catch(() => {}); loadTrend(false); }
   if (v === "atalhos") renderApps();
   if (v === "atividade") loadAudit();
   if (S) render(S);
