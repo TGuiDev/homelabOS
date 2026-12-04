@@ -17,6 +17,10 @@ Untrusted: anyone on the network, anyone on the internet reaching a published ap
 | Area | Protection |
 |---|---|
 | Login | PBKDF2-HMAC-SHA256 600k iterations; constant-time comparison; same cost for unknown users; 5 failures lock an IP for 15 min; 7-day random 128-bit sessions; cookie `HttpOnly; SameSite=Strict` (+`Secure` behind HTTPS) |
+| Two-factor (homelabOS) | Optional TOTP (RFC 6238, any authenticator app) per account, set up in Sistema → Segurança da conta; enabling needs the password and a valid code, disabling needs both; a code is accepted once (replay of the same 30-s step is refused); wrong codes count toward the IP lock. Lost phone: `homelabos -c homelab.conf --2fa-off` on the server |
+| Audit log | Logins (and failures), first access, power actions, deploys, deletions, database/bucket/domain changes and settings are appended to `data/audit.log` (0600, rotated) with user, IP and time; shown in the panel under *Atividade* (Hosting: users see only their own entries, the admin sees all). SQL text and secrets are never written |
+| Client IP behind a proxy | `X-Forwarded-For` / `Cf-Connecting-Ip` are only believed from loopback, and `X-Forwarded-For` only when opted in (`trust_proxy` / `behind_proxy`); the last entry (the one the proxy added) is used |
+| Parser robustness | The HTTP header parsers of both servers and the Hosting upload extractor are fuzzed (libFuzzer + ASan/UBSan, and a property-based fuzzer for the extractor); `make test` replays the corpus. See `fuzz/README.md` |
 | CSRF | All state-changing requests need `X-Requested-With`. Cookies do not isolate ports, so a page served on another port of the same host counts as "same site"; the header requires a CORS preflight that is never granted |
 | Session theft by apps | The Hosting proxy removes the panel cookie (`hl`) before forwarding requests to apps |
 | First access | The manager sets their own password only after the admin arms an invite (`--invite-manager`) with a single-use code; 10 wrong codes burn it |
@@ -37,7 +41,9 @@ Untrusted: anyone on the network, anyone on the internet reaching a published ap
 
 - **Native apps are best-effort isolation, not a security boundary.** Landlock does not restrict outbound network access, and connecting to existing local sockets or processes of the same user is only partly restricted depending on kernel version. Run code you do not trust in a **container**, or leave `native_users` empty.
 - Kernels without Landlock (< 5.13) run native apps unsandboxed (the log and the startup line say so).
-- Plain HTTP on the LAN: anyone who can sniff the network can read the session cookie. Use a VPN or TLS.
+- Plain HTTP on the LAN: anyone who can sniff the network can read the session cookie. Put the panels behind HTTPS (`docs/HTTPS.md`, `deploy/https.sh`) or a VPN.
+- TOTP protects against a stolen password, not against a stolen session cookie or a compromised server. Hosting has no 2FA of its own; it relies on the homelabOS login (or its provider).
+- The audit log stores the panel users' IPs (unlike the app statistics). It is a record for the admin, not tamper-proof: anyone with write access to `data/` can edit it.
 - Without `db-admin.sh`, Hosting falls back to the old mode in which the service user is a database superuser over the local socket, reachable by every process of that user. Run `deploy/db-admin.sh`.
 - A compromised administrator account owns the server by design (it can run commands).
 - Cookie *tossing*: an app can set a cookie named `hl` for the shared host and log users out (it cannot read or steal the real one).
@@ -45,8 +51,10 @@ Untrusted: anyone on the network, anyone on the internet reaching a published ap
 ## Hardening checklist for operators
 
 1. Keep `bind` on a private interface; do not port-forward the panels. Publish only apps, through the tunnel.
-2. Run `deploy/db-admin.sh` and delete any database role for the service user.
-3. Leave `native_users` empty unless you fully trust those people.
-4. Use fine-grained, read-only GitHub tokens.
-5. Run the services as the dedicated user created by `deploy/install.sh`, not your personal account.
-6. Keep the kernel, Podman and `cloudflared` updated.
+2. Put the panels behind HTTPS (`sudo bash deploy/https.sh tailscale` or `caddy <name>`) and turn on two-factor for the admin.
+3. Run `deploy/db-admin.sh` and delete any database role for the service user.
+4. Leave `native_users` empty unless you fully trust those people.
+5. Use fine-grained, read-only GitHub tokens.
+6. Run the services as the dedicated user created by `deploy/install.sh`, not your personal account.
+7. Keep the kernel, Podman and `cloudflared` updated.
+8. Look at *Atividade* now and then: unexpected logins, failed codes or deletions show up there.

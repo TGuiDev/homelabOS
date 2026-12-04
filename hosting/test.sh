@@ -18,7 +18,7 @@ diag() { # estado completo quando algo falha: ajuda a achar corrida em vez de ad
 }
 check() { if eval "$2"; then ok "$1"; else bad "$1  ($2)"; [ -n "${DIAG:-}" ] && diag; fi; }
 
-gcc -O2 -Wall -Wextra -Wno-format-truncation -pthread -o "$T/hosting" hosting.c || { echo "compilação falhou"; exit 1; }
+gcc -O2 -Wall -Wextra -Wno-format-truncation -pthread -o "$T/hosting" *.c || { echo "compilação falhou"; exit 1; }
 
 # painel falso: /api/me devolve o usuário conforme o cookie
 cat > "$T/dash.py" <<'EOF'
@@ -111,6 +111,7 @@ cert_domain=cert.example
 native_users=beto
 git_base=file://$T/gh/
 cf_api=http://127.0.0.1:18099
+health_timeout=3
 EOF
 "$T/hosting" -c "$T/hosting.conf" 2>"$T/err.log" & sleep 1.5
 
@@ -156,9 +157,64 @@ check "app privado atualizou para v2" '[ "$(curl -s -m 5 127.0.0.1:$PP)" = "v=2 
 check "historico registra 2 deploys" '[ "$(api ana GET "/api/app/log?id=site-privado&which=hist" | wc -l)" -ge 2 ]'
 check "log do deploy tem o commit" 'api ana GET "/api/app/log?id=site-privado&which=deploy" | grep -q "v2"'
 
+# ---- deploy sem downtime: requisições contínuas durante o deploy, nenhuma pode falhar ----
+cat > "$T/hammer.py" <<'PYEOF'
+import sys, time, urllib.request
+port, want, limit = sys.argv[1], sys.argv[2], time.time() + 40
+bad = ok = 0; seen = False
+while time.time() < limit:
+    try:
+        b = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode()
+        ok += 1
+        if b.startswith(f"v={want} "): seen = True; break
+    except Exception as e: bad += 1; print("falhou:", e, file=sys.stderr)
+    time.sleep(0.03)
+print(f"ok={ok} bad={bad} seen={seen}"); sys.exit(0 if seen and bad == 0 else 1)
+PYEOF
+wait_last() { for _ in $(seq 1 40); do api ana GET /api/overview | python3 -c "import sys,json; a=[x for x in json.load(sys.stdin)['apps'] if x['id']=='$1'][0]; sys.exit(0 if '$2' in a['last'] else 1)" && return 0; sleep 0.5; done; return 1; }
+appf() { api ana GET /api/overview | python3 -c "import sys,json; a=[x for x in json.load(sys.stdin)['apps'] if x['id']=='$1'][0]; print(a['$2'])"; }
+( cd "$T/gh/acme/site.git" && echo 3 > VERSION && git commit -qam "v3" )
+api ana POST "/api/app/deploy?id=site-privado" >/dev/null
+check "deploy sem downtime: nenhuma requisição falha durante a troca de v2 para v3" 'python3 "$T/hammer.py" $PP 3'
+check "deploy sem downtime: o log mostra a versão nova subindo ao lado e a troca" 'L=$(api ana GET "/api/app/log?id=site-privado&which=deploy"); echo "$L" | grep -q "ao lado da atual" && echo "$L" | grep -q "versão nova no ar"'
+sleep 7
+check "deploy sem downtime: a versão anterior é encerrada depois da troca" '[ "$(pgrep -f "^sh -c python3 app.py" | wc -l)" = 2 ]'
+( cd "$T/gh/acme/site.git" && cp app.py "$T/app.ok" && echo 'raise SystemExit("quebrado de proposito")' > app.py && echo 4 > VERSION && git commit -qam "v4 quebrada" )
+api ana POST "/api/app/deploy?id=site-privado" >/dev/null
+check "versão nova que não sobe: deploy dá erro e a anterior continua no ar" 'wait_last site-privado "terminou antes de responder" && [ "$(curl -s -m 5 127.0.0.1:$PP)" = "v=3 db=ola n=" ]'
+check "versão que falhou não fica guardada (toda pasta tem o seu .meta)" '[ "$(ls "$APP/apps/site-privado/rel" | grep -vc "\.meta$")" = "$(ls "$APP/apps/site-privado/rel" | grep -c "\.meta$")" ]'
+
+# ---- rollback: voltar para uma versão guardada, sem build e também sem downtime ----
+relof() { api ana GET "/api/deploys?app=site-privado" | python3 -c "import sys,json; print([x['rel'] for x in json.load(sys.stdin)['deploys'] if x['msg']=='$1' and x['rel']][0])"; }
+R2=$(relof v2)
+check "histórico diz quais deploys têm versão guardada e qual está no ar" 'api ana GET "/api/deploys?app=site-privado" | python3 -c "import sys,json; d=json.load(sys.stdin)[\"deploys\"]; assert [x for x in d if x[\"msg\"]==\"v3\" and x[\"current\"]==1]; assert all(not x[\"rel\"] for x in d if x[\"res\"]==\"erro\")"'
+check "rollback: versão no ar, inexistente ou de app alheio é recusada" 'api ana POST "/api/app/rollback?id=site-privado&rel=$(relof v3)" | grep -q "já é a versão no ar" && api ana POST "/api/app/rollback?id=site-privado&rel=123" | grep -q "não está mais guardada" && api beto POST "/api/app/rollback?id=site-privado&rel=$R2" | grep -q "não encontrada"'
+api ana POST "/api/app/rollback?id=site-privado&rel=$R2" >/dev/null
+check "rollback para v2, sem nenhuma requisição falhando" 'python3 "$T/hammer.py" $PP 2'
+check "rollback fica no histórico e no log de auditoria" 'sleep 1; api ana GET "/api/app/log?id=site-privado&which=hist" | tail -1 | grep -q "rollback" && grep -q "rollback.*site-privado" "$APP/audit.log"'
+check "rollback pausa o deploy automático: webhook é ignorado" '[ "$(appf site-privado hold)" = 1 ] && curl -s -X POST -H "X-Hub-Signature-256: $SIG" -H "X-GitHub-Event: push" --data "$BODY" http://127.0.0.1:$PORT/hook/site-privado | grep -q "rollback ativo"'
+( cd "$T/gh/acme/site.git" && cp "$T/app.ok" app.py && echo 5 > VERSION && git commit -qam "v5" )
+api ana POST "/api/app/deploy?id=site-privado" >/dev/null
+check "deploy manual volta ao normal (v5) e libera o automático" 'python3 "$T/hammer.py" $PP 5 && sleep 1 && [ "$(appf site-privado hold)" = 0 ]'
+check "versões antigas podadas: guarda no máximo 3" '[ "$(ls "$APP/apps/site-privado/rel" | grep -c "\.meta$")" -le 3 ] && [ "$(ls -d "$APP"/apps/site-privado/rel/*/ | wc -l)" -le 3 ]'
+
+# ---- logs ao vivo (SSE) ----
+sse() { curl -sN -m "$3" -H "Cookie: hl=${4:-$J}" "http://127.0.0.1:$PORT/api/app/stream?id=$1&which=$2"; }
+check "logs ao vivo: text/event-stream que começa com o final atual do log" 'curl -sN -m 2 -D - -o "$T/sse0" -H "Cookie: hl=$J" "http://127.0.0.1:$PORT/api/app/stream?id=site-privado&which=deploy" | grep -qi "content-type: text/event-stream"; head -c 4000 "$T/sse0" | grep -q "^event: reset" && grep -q "^data: ==> pronto em" "$T/sse0"'
+check "logs ao vivo: sem login => 401; app de outro usuário => 404" '[ "$(curl -s -o /dev/null -m 3 -w %{http_code} "http://127.0.0.1:$PORT/api/app/stream?id=site-privado&which=deploy")" = 401 ] && [ "$(curl -s -o /dev/null -m 3 -w %{http_code} -H "Cookie: hl=$H" "http://127.0.0.1:$PORT/api/app/stream?id=site-privado&which=deploy")" = 404 ]'
+sse site-privado deploy 25 > "$T/sse1" &
+SSEP=$!
+sleep 1
+( cd "$T/gh/acme/site.git" && echo 6 > VERSION && git commit -qam "v6" )
+api ana POST "/api/app/deploy?id=site-privado" >/dev/null
+aft() { awk "/^event: reset/{buf=\"\"; n++} n>=2{buf=buf \$0 \"\\n\"} END{printf \"%s\", buf}" "$T/sse1"; } # o que veio depois do 2º reset (o log do deploy novo)
+check "logs ao vivo: o deploy novo chega pelo stream (reset do log truncado e as linhas novas)" 'for _ in $(seq 1 60); do aft | grep -q "^data: ==> pronto em" && break; sleep 0.5; done; aft | grep -q "^data: ==> Deploy de" && aft | grep -q "^data: ==> versão nova no ar" && aft | grep -q "^data: ==> pronto em"'
+kill $SSEP 2>/dev/null; wait $SSEP 2>/dev/null
+check "logs ao vivo: conexão fechada pelo navegador libera a thread (não acumula streams)" 'for i in $(seq 1 30); do curl -sN -m 1 -H "Cookie: hl=$J" "http://127.0.0.1:$PORT/api/app/stream?id=site-privado&which=run" >/dev/null; done; sleep 1; [ "$(curl -s -o /dev/null -m 2 -w %{http_code} -H "Cookie: hl=$J" "http://127.0.0.1:$PORT/api/app/stream?id=site-privado&which=run")" = 200 ]'
+
 check "parar" 'api ana POST "/api/app/stop?id=site-privado" | grep -q ok && wait_state x stopped'
 sleep 1; check "app parado => o proxy segue na porta e responde 502" '[ "$(curl -s -m 2 -o /dev/null -w %{http_code} 127.0.0.1:$PP)" = 502 ]'
-check "iniciar de novo" 'api ana POST "/api/app/start?id=site-privado" | grep -q ok; sleep 2; [ "$(curl -s -m 5 127.0.0.1:$PP)" = "v=2 db=ola n=" ]'
+check "iniciar de novo" 'api ana POST "/api/app/start?id=site-privado" | grep -q ok; sleep 2; [ "$(curl -s -m 5 127.0.0.1:$PP)" = "v=6 db=ola n=" ]'
 # queda do líder do grupo (o sh) deixa o python órfão: o hosting precisa encerrá-lo e religar o app, sem ficar preso na porta
 LEAD=$(pgrep -f "^sh -c python3 app.py" | head -1)
 check "app que cai e reiniciado (mata o sh, o python fica órfão)" 'kill -9 $LEAD; sleep 6; curl -s -m 3 127.0.0.1:$PP | grep -q "v="'
@@ -218,15 +274,15 @@ check "apagar banco solto roda DROP" 'api ana POST "/api/db/delete?id=h_meu_banc
 
 # ---- podman (simulado): confere o comando exato de build e de run ----
 check "banco compartilhado para o app em container" 'api ana POST /api/db/create "name=Pod&engine=postgres&scope=shared" | grep -q "\"ok\":1"'
-check "app com Dockerfile: runtime auto escolhe podman, faz build e run" 'api ana POST /api/app/save "name=Boxed&scope=shared&repo=acme/dock&runtime=auto&cport=8080&mem=256&volume=/data&db=h_pod&env=A=1&deploy=1" | grep -q "\"ok\":1"; sleep 5; grep -q "^build -t localhost/hs-boxed:latest -f .*/apps/boxed/src/Dockerfile .*/apps/boxed/src" "$PODMAN_LOG"'
+check "app com Dockerfile: runtime auto escolhe podman, faz build e run" 'api ana POST /api/app/save "name=Boxed&scope=shared&repo=acme/dock&runtime=auto&cport=8080&mem=256&volume=/data&db=h_pod&env=A=1&deploy=1" | grep -q "\"ok\":1"; sleep 5; grep -q "^build -t localhost/hs-boxed:[0-9]* -f .*/apps/boxed/rel/[0-9]*/Dockerfile .*/apps/boxed/rel/[0-9]*$" "$PODMAN_LOG"'
 BX=$(api ana GET /api/overview | python3 -c 'import sys,json; print([a["iport"] for a in json.load(sys.stdin)["apps"] if a["id"]=="boxed"][0])')
 RUNL=$(grep "^run " "$PODMAN_LOG" | tail -1)
-check "podman run: loopback do host (app com banco), nome, memória, porta só no loopback, segurança" 'echo "$RUNL" | grep -q -- "--rm --network=pasta:--map-host-loopback,169.254.1.2 --name hs-boxed --security-opt no-new-privileges --cap-drop=NET_RAW --pids-limit=1024 --memory 256m -p 127.0.0.1:$BX:8080 "'
+check "podman run: loopback do host (app com banco), nome, memória, porta só no loopback, segurança" 'echo "$RUNL" | grep -q -- "--rm --network=pasta:--map-host-loopback,169.254.1.2 --name hs-boxed-[0-9]* --security-opt no-new-privileges --cap-drop=NET_RAW --pids-limit=1024 --memory 256m -p 127.0.0.1:$BX:8080 "'
 check "podman run: PORT é a do container; banco aponta para host.containers.internal (valores pelo ambiente, só o NOME no argv)" 'echo "$RUNL" | grep -q -- "-e PORT " && echo "$RUNL" | grep -q -- "-e DB_PASSWORD " && grep -q "^PORT=8080" "$PODMAN_ENV" && grep -q "^DB_HOST=host.containers.internal" "$PODMAN_ENV" && grep -q "^DATABASE_URL=postgres://h_pod:.*@host.containers.internal:5432/h_pod" "$PODMAN_ENV" && grep -q "^A=1" "$PODMAN_ENV"'
 check "senha do banco nunca aparece no argv do podman nem do psql/mariadb" '! echo "$RUNL" | grep -q "$(sed -n "s/^DB_PASSWORD=//p" "$PODMAN_ENV" | tail -1)" && ! grep "^ARGS" "$FAKE_LOG" | grep -qi "password"'
-check "podman run: volume nomeado e imagem local por último" 'echo "$RUNL" | grep -q -- "-v hs-boxed-data:/data localhost/hs-boxed:latest$"'
+check "podman run: volume nomeado e imagem local por último" 'echo "$RUNL" | grep -q -- "-v hs-boxed-data:/data localhost/hs-boxed:[0-9]*$"'
 check "container conta como rodando" 'api ana GET /api/overview | python3 -c "import sys,json; a=[x for x in json.load(sys.stdin)[\"apps\"] if x[\"id\"]==\"boxed\"][0]; sys.exit(0 if a[\"state\"]==\"running\" and a[\"rt\"]==\"podman\" else 1)"'
-check "excluir app limpa container, imagem e volume no podman" 'api ana POST "/api/app/delete?id=boxed" | grep -q ok && grep -q "^rm -f hs-boxed" "$PODMAN_LOG" && grep -q "^rmi -f localhost/hs-boxed:latest" "$PODMAN_LOG" && grep -q "^volume rm -f hs-boxed-data" "$PODMAN_LOG"'
+check "excluir app limpa container, imagem e volume no podman" 'api ana POST "/api/app/delete?id=boxed" | grep -q ok && grep -q "^rm -f hs-boxed" "$PODMAN_LOG" && grep -q "^rmi -f localhost/hs-boxed:[0-9]" "$PODMAN_LOG" && grep -q "^rmi -f localhost/hs-boxed:latest" "$PODMAN_LOG" && grep -q "^volume rm -f hs-boxed-data" "$PODMAN_LOG"'
 api ana POST "/api/db/delete?id=h_pod" >/dev/null
 
 # ---- projetos por arquivo (zip / tar.gz), detecção da estrutura e acesso por porta ----
@@ -280,7 +336,7 @@ check "zip: arquivo corrompido => formato não suportado" 'upload estatico "$T/r
 check "zip: upload do site estático (pasta por fora + __MACOSX)" 'upload estatico "$T/static.zip" | grep -q "\"ok\":1" && wait_state estatico running'
 EP=$(appf estatico port)
 check "zip: site servido, estrutura detectada, pasta de fora achatada" '[ "$(curl -s -m 5 127.0.0.1:$EP)" = "<h1>ola estatico</h1>" ] && api ana GET "/api/app/log?id=estatico&which=deploy" | grep -q "site estático" && api ana GET "/api/app/log?id=estatico&which=deploy" | grep -q "pasta \"meusite\""'
-check "zip: __MACOSX removido e histórico mostra origem upload" '[ ! -e "$APP/apps/estatico/src/__MACOSX" ] && api ana GET "/api/app/log?id=estatico&which=hist" | grep -q "upload"'
+check "zip: __MACOSX removido e histórico mostra origem upload" '[ -z "$(find "$APP/apps/estatico" -name __MACOSX)" ] && api ana GET "/api/app/log?id=estatico&which=hist" | grep -q "upload"'
 check "zip: comando detectado fica salvo e visível" 'appf estatico start | grep -q "python3 -m http.server"'
 check "porta: expose=1 abre pelo IP da rede" '[ -z "$LAN" ] || [ "$(curl -s -m 5 http://$LAN:$EP)" = "<h1>ola estatico</h1>" ]'
 check "porta: expose=0 religa e fecha para a rede, mantém o loopback" 'api ana POST /api/app/save "id=estatico&name=Estatico&scope=private&source=zip&expose=0&start=$START" | grep -q ok; sleep 4; [ "$(curl -s -m 5 127.0.0.1:$EP)" = "<h1>ola estatico</h1>" ] && { [ -z "$LAN" ] || ! curl -s -m 2 http://$LAN:$EP >/dev/null; }'
@@ -296,10 +352,10 @@ check "zip: Python sem requirements detectado (python3 app.py)" 'upload pyapp "$
 api ana POST /api/app/save "name=Vazio&scope=private&source=zip" >/dev/null
 check "zip: estrutura desconhecida => mensagem clara" 'upload vazio "$T/vazio.zip" | grep -q ok; wait_last vazio "não reconheci a estrutura"'
 api ana POST /api/app/save "name=Slip&scope=private&source=zip&expose=0" >/dev/null
-check "zip-slip: arquivo com ../ é recusado inteiro e nada escapa da pasta do app" 'upload slip "$T/slip.zip" | grep -q ok; wait_last slip "não consegui extrair" && [ ! -e "$APP/apps/slip/evil.txt" ] && [ ! -e "$APP/apps/evil.txt" ] && [ ! -e "$APP/apps/slip/src/evil.txt" ] && api ana GET "/api/app/log?id=slip&which=deploy" | grep -q "caminho inválido"'
+check "zip-slip: arquivo com ../ é recusado inteiro e nada escapa da pasta do app" 'upload slip "$T/slip.zip" | grep -q ok; wait_last slip "não consegui extrair" && [ -z "$(find "$APP" -name evil.txt)" ] && [ ! -d "$APP/apps/slip/rel" -o -z "$(ls -A "$APP/apps/slip/rel" 2>/dev/null)" ] && api ana GET "/api/app/log?id=slip&which=deploy" | grep -q "caminho inválido"'
 api ana POST /api/app/save "name=Dock&scope=private&source=zip&expose=1&cport=8080" >/dev/null
-check "tar.gz com Dockerfile: runtime podman, build no src achatado" 'upload dock "$T/dock.tar.gz" | grep -q ok; wait_state dock running; grep -q "^build -t localhost/hs-dock:latest -f .*/apps/dock/src/Dockerfile" "$PODMAN_LOG"'
-check "podman publica só no loopback, na porta interna (o proxy contador abre a pública)" 'grep "^run " "$PODMAN_LOG" | grep -- "--name hs-dock " | tail -1 | grep -q -- "-p 127.0.0.1:$(appf dock iport):8080 "'
+check "tar.gz com Dockerfile: runtime podman, build na pasta da versão (achatada)" 'upload dock "$T/dock.tar.gz" | grep -q ok; wait_state dock running; grep -q "^build -t localhost/hs-dock:[0-9]* -f .*/apps/dock/rel/[0-9]*/Dockerfile" "$PODMAN_LOG"'
+check "podman publica só no loopback, na porta interna (o proxy contador abre a pública)" 'grep "^run " "$PODMAN_LOG" | grep -- "--name hs-dock-[0-9]* " | tail -1 | grep -q -- "-p 127.0.0.1:$(appf dock iport):8080 "'
 check "upload em app do GitHub é recusado" 'upload site-comum "$T/static.zip" | grep -q "usa GitHub"'
 check "upload de app alheio é recusado" 'curl -s -X POST -H "Cookie: hl=$H" -H "X-Requested-With: hosting" --data-binary "@$T/static.zip" "http://127.0.0.1:$PORT/api/app/upload?id=estatico&name=x.zip" | grep -q "não encontrada"'
 check "nova versão por upload substitui a anterior" 'upload estatico "$T/static.zip" | grep -q ok; sleep 4; wait_state estatico running; [ "$(appf estatico upname)" = "static.zip" ]'
@@ -323,7 +379,7 @@ import sys,json; t=json.load(sys.stdin)[\"top\"]
 k=lambda n:[x[0] for x in t[n]]
 assert \"/\" in k(\"pages\") and \"news.example\" in k(\"refs\") and \"(direto)\" in k(\"refs\"), t
 assert \"BR\" in k(\"countries\") and \"US\" in k(\"countries\") and \"Chrome\" in k(\"browsers\") and \"Celular\" in k(\"devices\"), t"'
-for n in 12345 98765; do mkdir -p "$APP/apps/estatico/src/p/$n" && echo x > "$APP/apps/estatico/src/p/$n/index.html"; done
+ER=$APP/apps/estatico/rel/$(appf estatico rel); for n in 12345 98765; do mkdir -p "$ER/p/$n" && echo x > "$ER/p/$n/index.html"; done
 hit "$CH" 203.0.113.1 BR "" /p/12345/ >/dev/null; hit "$CH" 203.0.113.1 BR "" /p/98765/ >/dev/null
 check "rota com número/hash vira :id nos tops (não explode a tabela)" 'st estatico | python3 -c "
 import sys,json; p=dict(json.load(sys.stdin)[\"top\"][\"pages\"]); assert p.get(\"/p/:id/\")==2 and not any(\"12345\" in k for k in p), p"'
@@ -358,7 +414,7 @@ check "branch que começa com - é recusada (injeção de opção do git)" 'api 
 check "env grande demais não estoura o buffer" 'api ana POST /api/app/save "name=Inj5&source=zip&env=$(python3 -c "print(\"A=\"+\"x\"*2046)")" | grep -q "\"ok\":1" ; api ana POST /api/app/save "name=Inj6&source=zip&env=$(python3 -c "print(\"A=\"+\"x\"*3000)")" | grep -qi "ok\|grandes\|inválid"; kill -0 $(pgrep -f "^$T/hosting -c" | head -1)'
 
 check "Dockerfile que é link simbólico não vira build (não vaza arquivo do servidor no log)" 'api ana POST /api/app/save "name=Sym&scope=private&repo=acme/sym&runtime=auto&deploy=1" >/dev/null; sleep 5; ! grep -q "hs-sym" "$PODMAN_LOG" && ! api ana GET "/api/app/log?id=sym&which=deploy" | grep -q "$(cat /etc/hostname)"'
-check "tar.gz: link simbólico é ignorado (não aponta para /etc dentro do app)" 'api ana POST /api/app/save "name=Lnk&scope=private&source=zip&expose=0" >/dev/null; upload lnk "$T/link.tar.gz" | grep -q ok; wait_state lnk running; [ ! -e "$APP/apps/lnk/src/link" ] && api ana GET "/api/app/log?id=lnk&which=deploy" | grep -q "ignorados"'
+check "tar.gz: link simbólico é ignorado (não aponta para /etc dentro do app)" 'api ana POST /api/app/save "name=Lnk&scope=private&source=zip&expose=0" >/dev/null; upload lnk "$T/link.tar.gz" | grep -q ok; wait_state lnk running; [ -z "$(find "$APP/apps/lnk" -name link)" ] && api ana GET "/api/app/log?id=lnk&which=deploy" | grep -q "ignorados"'
 
 check "proxy tira o cookie de sessão do painel (hl) mas deixa os outros" 'api ana POST /api/app/save "name=Echo2&scope=private&source=zip&expose=0" >/dev/null; upload echo2 "$T/echo.zip" | grep -q ok; wait_state echo2 running; R=$(curl -s -m 10 -H "Cookie: hl=$J; tema=escuro; x=1" --data x 127.0.0.1:$(appf echo2 port)); echo "$R" | grep -q ":tema=escuro; x=1$" && ! echo "$R" | grep -q "hl="'
 check "proxy: só o cookie hl some (nenhum Cookie sobra, nem vazio)" 'R=$(curl -s -m 10 -H "Cookie: hl=$J" --data x 127.0.0.1:$(appf echo2 port)); [ "${R##*:}" = "" ]'
@@ -424,7 +480,7 @@ check "log do deploy com erro também fica guardado" 'api ana GET "/api/deploys?
 mkdir -p "$APP/apps/estatico/deploys"; for i in $(seq 1 34); do : > "$APP/apps/estatico/deploys/$((1000000000 + i)).log"; done
 api ana POST "/api/app/deploy?id=estatico" >/dev/null; wait_state estatico running
 check "poda: só os $((30)) logs mais recentes ficam (o mais antigo sai, o novo entra)" '[ "$(ls "$APP/apps/estatico/deploys" | wc -l)" = 30 ] && [ ! -e "$APP/apps/estatico/deploys/1000000001.log" ] && ls "$APP/apps/estatico/deploys" | grep -qv "^10000000"'
-check "mensagem com TAB/quebra de linha não quebra o histórico (uma linha por deploy)" '[ "$(awk -F"\t" "NF!=6" "$APP/apps/estatico/history.tsv" | wc -l)" = 0 ]'
+check "mensagem com TAB/quebra de linha não quebra o histórico (uma linha por deploy)" '[ "$(awk -F"\t" "NF!=7" "$APP/apps/estatico/history.tsv" | wc -l)" = 0 ]'
 
 # ---- explorador de bancos: roda como o próprio usuário do banco ----
 api ana POST /api/db/create "name=Explora&engine=postgres&scope=private" | grep -q '"ok":1'
@@ -529,6 +585,19 @@ check "depois de desligar o app o bucket pode ser apagado" 'api ana POST /api/bu
 stop_hosting; "$T/hosting" -c "$T/hosting.conf" 2>>"$T/err.log" & sleep 3
 check "bucket: configuração e totais sobrevivem ao reinício" 'api ana GET /api/overview | python3 -c "import sys,json; b={x[\"id\"]:x for x in json.load(sys.stdin)[\"buckets\"]}; assert b[\"fotos-da-casa\"][\"public\"]==1 and b[\"fotos-da-casa\"][\"files\"]==2 and \"comum\" in b"'
 check "bucket: apagar remove pasta e configuração (beto não apaga o da ana)" 'BK=$H bkapi fotos-da-casa delete | grep -q "não encontrado" && [ -d "$APP/buckets/fotos-da-casa" ] && bkapi fotos-da-casa delete | grep -q ok && [ ! -e "$APP/buckets/fotos-da-casa" ] && [ ! -e "$APP/buckets/fotos-da-casa.conf" ] && ! api ana GET /api/overview | grep -q fotos-da-casa'
+
+check "linha de 1 caractere no fim do cabeçalho: o corpo não vira cabeçalho (achado do fuzzer)" 'R=$(printf "GET /api/me HTTP/1.1\r\nX\r\n\r\nCookie: hl=$J\r\n\r\n" | python3 -c "import socket,sys; s=socket.create_connection((\"127.0.0.1\",$PORT)); s.sendall(sys.stdin.buffer.read()); print(s.recv(200).decode(errors=\"replace\").split(chr(13))[0])"); echo "$R" | grep -q " 401"'
+# auditoria
+AU=$APP/audit.log
+check "auditoria: arquivo 0600, uma linha por ação com 5 campos" '[ "$(stat -c %a "$AU")" = 600 ] && awk -F"\t" "NF!=5{bad=1} END{exit bad}" "$AU"'
+check "auditoria: criar app, banco, bucket e domínio registra quem e o quê" 'grep -q "	ana	127.0.0.1	app-salvo	Site Privado \[site-privado\] criada" "$AU" && grep -q "	beto	[^	]*	banco-criado	Comum (mysql) \[h_comum\] compartilhado" "$AU" && grep -q "	ana	[^	]*	banco-apagado	" "$AU" && grep -q "	bucket-criado	" "$AU" && grep -q "	dominio-adicionado	" "$AU"'
+check "auditoria: deploy pelo webhook fica como github" 'grep -q "	github	[^	]*	deploy	\[site-privado\] push em main (webhook)" "$AU"'
+check "auditoria: SQL guarda só o tipo do comando, nunca o texto" 'grep -q "	sql	Explora \[h_explora\]: SELECT" "$AU" && ! grep -qi "from \|where " "$AU"'
+check "auditoria: falhas (404, 409...) não viram linha" '! grep -q "	app-apagado	nao-existe" "$AU" && api ana POST "/api/app/delete?id=nao-existe" >/dev/null && ! grep -q "nao-existe" "$AU"'
+check "auditoria: arquivos que um app mexe com o token do bucket não entram" '! grep -q "bucket-envio	\[tok\]" "$AU"'
+check "auditoria: token da API aparece como (API)" '[ "$(curl -s -o /dev/null -w %{http_code} -X POST -H "Authorization: Bearer $(cat "$APP/api_token")" -H "X-Requested-With: hosting" --data "hook_host=" http://127.0.0.1:$PORT/api/settings)" = 200 ] && grep -q "	ana (API)	127.0.0.1	configuracoes	endereço de webhooks: (nenhum)" "$AU"'
+check "auditoria: o administrador lê tudo; o beto só as próprias linhas" 'api ana GET "/api/audit?n=500" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d[\"admin\"]==1 and {e[\"user\"] for e in d[\"entries\"]} >= {\"ana\",\"beto\",\"github\"}" && api beto GET "/api/audit?n=500" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d[\"admin\"]==0 and d[\"entries\"] and all(e[\"user\"]==\"beto\" for e in d[\"entries\"])"'
+check "auditoria: sem login => 401" '[ "$(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT/api/audit)" = 401 ]'
 
 stop_hosting
 check "ao desligar as estatísticas são gravadas (hora atual e tops do dia)" '[ -s "$APP/apps/estatico/stats.cur" ] && ls "$APP"/apps/estatico/top-*.tsv >/dev/null'

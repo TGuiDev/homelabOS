@@ -118,6 +118,7 @@ function appCard(a) {
     h("div", {}, icon("rocket"), h("span", {}, a.commit ? [a.zip ? null : h("code", {}, a.commit.slice(0, 7)), `${a.zip ? "" : " "}${a.msg}`, ` · ${ago(a.deployed)}`] : "Nenhum deploy ainda")),
     h("div", {}, icon("layers"), h("span", {}, `${a.zip ? `Arquivo: ${a.upname || "nenhum enviado"}` : `${a.repo} · ${a.branch}`} · ${a.rt === "podman" ? "container" : a.rt === "native" ? "processo" : a.runtime === "podman" ? "container" : a.runtime === "native" ? "processo" : "automático"}`)),
     h("div", {}, icon("pulse"), h("span", {}, st)),
+    a.hold ? h("div", {}, icon("redo"), h("span", {}, "Voltou para uma versão anterior: deploy automático pausado até o próximo deploy manual")) : null,
     a.online || a.vis ? h("div", {}, icon("eye"), h("a", { href: "#estatisticas", onclick: () => { stSel = a.id; } }, `${a.online} online agora · ${nf0.format(a.vis)} visitantes hoje`)) : null,
     bad ? h("div", { class: "err" }, h("span", {}, a.last)) : null);
   const acts = h("div", { class: "acard-b" },
@@ -252,20 +253,39 @@ $("#app-form").addEventListener("submit", async (e) => {
 });
 
 /* logs / histórico / webhook */
-let L = { id: null, tab: "deploy", timer: 0 };
-const TRIG = { manual: "Manual", webhook: "Webhook", poll: "Verificação" };
+let L = { id: null, tab: "deploy", timer: 0, es: null };
+const TRIG = { manual: "Manual", webhook: "Webhook", poll: "Verificação", rollback: "Rollback", upload: "Envio de arquivo" };
 function openLogs(id, tab) {
   L.id = id; $("#log-t").textContent = D.apps.find((a) => a.id === id)?.name || id;
   setTab(tab); const d = $("#dlg-log"); if (!d.open) d.showModal();
-  clearInterval(L.timer); L.timer = setInterval(loadLog, 1500);
 }
-$("#dlg-log").addEventListener("close", () => clearInterval(L.timer));
+$("#dlg-log").addEventListener("close", () => { clearInterval(L.timer); stopStream(); });
+/* logs de deploy e execução chegam ao vivo por SSE (/api/app/stream); se o EventSource não conectar, volta a buscar a cada 1,5 s */
+function stopStream() { if (L.es) { L.es.close(); L.es = null; } $("#log-live").hidden = true; }
+function startStream(id, tab) {
+  stopStream(); clearInterval(L.timer);
+  if (!window.EventSource) { L.timer = setInterval(loadLog, 1500); loadLog(); return; }
+  const es = new EventSource(`/api/app/stream?id=${encodeURIComponent(id)}&which=${tab}`), pre = $("#log-pre"), live = $("#log-live");
+  const empty = tab === "run" ? "O app ainda não escreveu nada." : "Nenhum deploy foi feito ainda.";
+  let fails = 0;
+  const put = (txt, reset) => {
+    const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+    if (reset) pre.textContent = txt || empty;
+    else { if (pre.textContent === empty || pre.textContent === LOG_WAIT || pre.textContent === LOG_FAIL) pre.textContent = ""; pre.append(txt); }
+    if (stick) pre.scrollTop = pre.scrollHeight;
+  };
+  es.addEventListener("reset", (e) => { fails = 0; live.hidden = false; put(e.data ? e.data + "\n" : "", true); });
+  es.onmessage = (e) => put(e.data + "\n", false);
+  es.onerror = () => { live.hidden = true; if (++fails >= 3 && L.es === es) { stopStream(); L.timer = setInterval(loadLog, 1500); loadLog(); } }; // o navegador já tenta reconectar sozinho
+  L.es = es;
+}
 $("#log-tabs").addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) setTab(b.dataset.t); });
 function setTab(t) {
   L.tab = t; segSet($("#log-tabs"), "t", t);
   $("#log-pre").textContent = LOG_WAIT; $("#log-hist").replaceChildren(h("div", { class: "empty" }, h("b", {}, LOG_WAIT)));
   $("#log-pre").hidden = !(t === "deploy" || t === "run"); $("#log-hist").hidden = t !== "hist"; $("#log-hook").hidden = t !== "hook";
-  if (t === "hook") renderHook(); else loadLog();
+  stopStream(); clearInterval(L.timer);
+  if (t === "hook") renderHook(); else if (t === "hist") loadLog(); else startStream(L.id, t);
 }
 let logKey = "";
 const LOG_WAIT = "Carregando…", LOG_FAIL = "Sem resposta do servidor (a conexão pode estar lenta). Tentando de novo…";
@@ -513,24 +533,55 @@ function drawDeploys() {
   const oks = DP.deploys.filter((x) => x.res === "ok"), rows = DP.deploys.filter((x) => !res || x.res === res);
   const avg = oks.length ? Math.round(oks.reduce((n, x) => n + x.secs, 0) / oks.length) : 0, last = DP.deploys[0];
   const stat = (x) => (x.res === "ok" ? h("span", { class: "dp-st ok" }, h("i", {}), "Ok") : h("span", { class: "dp-st bad" }, h("i", {}), "Erro"));
+  const back = (x, e) => {
+    e.stopPropagation();
+    confirmDlg({ title: `Voltar “${x.name}” para esta versão?`, text: `Sobe de novo a versão ${x.sha !== "-" && x.sha !== "0000000" ? x.sha + " " : ""}de ${fdate(x.ts)}, sem build e sem tirar o app do ar. O deploy automático fica pausado até o próximo deploy manual.`, ok: "Voltar versão" })
+      .then((ok) => ok && act(`/api/app/rollback?id=${encodeURIComponent(x.app)}&rel=${x.rel}`, null, "Voltando para a versão anterior")).then((j) => { if (j) { openLogs(x.app, "deploy"); loadDeploys(); } });
+  };
+  const ver = (x) => (x.current ? h("span", { class: "tag on", title: "Esta é a versão no ar" }, "No ar") : x.rel ? h("button", { type: "button", class: "btn sm", title: "Voltar para esta versão", onclick: (e) => back(x, e) }, "Voltar") : null);
   const tr = (x) => h("tr", { class: x.log ? "click" : "", ...(x.log ? { tabindex: "0", role: "button", onclick: () => openDeployLog(x), onkeydown: (e) => { if (e.key === "Enter") openDeployLog(x); } } : { title: "O log deste deploy não foi guardado" }) },
     h("td", {}, stat(x)), h("td", {}, h("b", {}, x.name)),
     h("td", { class: "dp-msg" }, x.sha !== "-" && x.sha !== "0000000" ? h("code", {}, x.sha) : null, x.msg && x.msg !== "-" ? ` ${x.msg}` : ""),
-    h("td", {}, TRIG[x.trig] || (x.trig === "upload" ? "Envio de arquivo" : x.trig)), h("td", { class: "r" }, dpDur(x.secs)), h("td", { class: "r", title: new Date(x.ts * 1000).toLocaleString("pt-BR") }, ago(x.ts)));
+    h("td", {}, TRIG[x.trig] || (x.trig === "upload" ? "Envio de arquivo" : x.trig)), h("td", { class: "r" }, dpDur(x.secs)), h("td", { class: "r", title: new Date(x.ts * 1000).toLocaleString("pt-BR") }, ago(x.ts)), h("td", { class: "r" }, ver(x)));
   const live = DP.building.filter((b) => !$("#dp-app").value || b.app === $("#dp-app").value).map((b) =>
-    h("tr", { class: "click", tabindex: "0", role: "button", onclick: () => openLogs(b.app, "deploy") }, h("td", {}, h("span", { class: "dp-st run" }, h("i", {}), "Em andamento")), h("td", {}, h("b", {}, b.name)), h("td", { class: "dp-msg" }, "Construindo agora… clique para acompanhar o log"), h("td", {}), h("td", { class: "r" }, dpDur(Math.max(0, Math.floor(Date.now() / 1000 - b.since)))), h("td", { class: "r" }, ago(b.since))));
+    h("tr", { class: "click", tabindex: "0", role: "button", onclick: () => openLogs(b.app, "deploy") }, h("td", {}, h("span", { class: "dp-st run" }, h("i", {}), "Em andamento")), h("td", {}, h("b", {}, b.name)), h("td", { class: "dp-msg" }, "Construindo agora… clique para acompanhar o log"), h("td", {}), h("td", { class: "r" }, dpDur(Math.max(0, Math.floor(Date.now() / 1000 - b.since)))), h("td", { class: "r" }, ago(b.since)), h("td", {})));
   body.replaceChildren(h("div", {},
     h("div", { class: "kpis" },
       kpi("Deploys", nf0.format(DP.deploys.length), "no histórico carregado"),
       kpi("Taxa de sucesso", DP.deploys.length ? `${Math.round((oks.length / DP.deploys.length) * 100)}%` : "–", `${nf0.format(DP.deploys.length - oks.length)} com erro`),
       kpi("Duração média", oks.length ? dpDur(avg) : "–", "só deploys com sucesso"),
       kpi("Último deploy", last ? ago(last.ts) : "–", last ? `${last.name} · ${last.res === "ok" ? "ok" : "erro"}` : "nenhum ainda")),
-    rows.length || live.length ? h("div", { class: "card dp-card" }, h("table", { class: "hist dp" }, h("thead", {}, h("tr", {}, ...["Resultado", "Aplicação", "Commit", "Origem", "Duração", "Quando"].map((x, i) => h("th", { class: i > 3 ? "r" : "" }, x)))), h("tbody", {}, ...live, ...rows.map(tr))))
+    rows.length || live.length ? h("div", { class: "card dp-card" }, h("table", { class: "hist dp" }, h("thead", {}, h("tr", {}, ...["Resultado", "Aplicação", "Commit", "Origem", "Duração", "Quando", "Versão"].map((x, i) => h("th", { class: i > 3 ? "r" : "" }, x)))), h("tbody", {}, ...live, ...rows.map(tr))))
       : h("div", { class: "card empty" }, h("b", {}, res ? "Nenhum deploy com esse filtro" : "Nenhum deploy ainda"), h("span", {}, "Cada deploy, manual, por webhook ou por envio de arquivo, aparece aqui com o log completo."))));
 }
 $("#dp-app").addEventListener("change", loadDeploys);
 $("#dp-res").addEventListener("change", () => { if (DP) drawDeploys(); });
 setInterval(() => { if (!document.hidden) loadDeploys(); }, 4000);
+
+/* ---------- atividade (log de auditoria) ---------- */
+const AU_NAMES = { "app-salvo": "Aplicação salva", "app-arquivo": "Arquivo enviado", "app-apagado": "Aplicação apagada", "webhook-criado": "Webhook criado", deploy: "Deploy",
+  "app-iniciado": "Iniciou", "app-parado": "Parou", "app-reiniciado": "Reiniciou", "banco-criado": "Banco criado", "banco-apagado": "Banco apagado", sql: "Comando SQL",
+  "bucket-criado": "Pasta criada", "bucket-alterado": "Pasta alterada", "bucket-apagado": "Pasta apagada", "bucket-envio": "Arquivo na pasta", "bucket-exclusao": "Arquivo excluído",
+  "bucket-movido": "Arquivo movido", "bucket-pasta": "Subpasta criada", "dominio-adicionado": "Domínio adicionado", "dominio-removido": "Domínio removido", configuracoes: "Configurações" };
+let AU = null;
+async function loadAudit() {
+  try { const r = await api("/api/audit?n=500"); if (r.ok) AU = await r.json(); } catch {}
+  drawAudit();
+}
+function drawAudit() {
+  const body = $("#au-body"); if (!AU) { body.replaceChildren(); return; }
+  $("#au-notes").textContent = AU.admin ? "Tudo o que foi feito na Hospedagem, por qualquer usuário. Os mais recentes primeiro." : "Suas ações na Hospedagem. Os mais recentes primeiro.";
+  const q = $("#au-filter").value.trim().toLowerCase();
+  const rows = AU.entries.filter((e) => !q || [e.user, e.ip, e.action, AU_NAMES[e.action] || "", e.detail].join(" ").toLowerCase().includes(q));
+  body.replaceChildren(rows.length
+    ? h("div", { class: "card dp-card" }, h("table", { class: "hist dp" },
+        h("thead", {}, h("tr", {}, ...["Quando", "Quem", "Ação", "Detalhe", "IP"].map((x, i) => h("th", { class: i === 4 ? "r" : "" }, x)))),
+        h("tbody", {}, ...rows.map((e) => h("tr", {},
+          h("td", { title: new Date(e.ts * 1000).toLocaleString("pt-BR") }, fdate(e.ts)), h("td", {}, h("b", {}, e.user)), h("td", {}, AU_NAMES[e.action] || e.action),
+          h("td", { class: "dp-msg" }, e.detail), h("td", { class: "r" }, e.ip))))))
+    : h("div", { class: "card empty" }, h("b", {}, q ? "Nada com esse filtro" : "Nenhuma atividade ainda"), h("span", {}, "Criar, publicar, parar ou apagar aplicações, bancos, pastas e domínios aparece aqui.")));
+}
+$("#au-filter").addEventListener("input", drawAudit);
 
 /* ---------- explorador de banco ---------- */
 let X = null; // {id, db, tables, sel, tab, page, sort, dir, seq, sql}
@@ -732,7 +783,7 @@ $("#bk-form").addEventListener("submit", async (e) => {
 });
 
 /* ---------- rotas e atualização ---------- */
-const TITLES = { apps: "Aplicações", estatisticas: "Estatísticas", deploys: "Histórico de deploys", bancos: "Bancos de dados", arquivos: "Arquivos", dominios: "Domínios" };
+const TITLES = { apps: "Aplicações", estatisticas: "Estatísticas", deploys: "Histórico de deploys", bancos: "Bancos de dados", arquivos: "Arquivos", dominios: "Domínios", atividade: "Atividade" };
 function route() {
   const [h0, ...sub] = location.hash.slice(1).split("/"), v = TITLES[h0] ? h0 : "apps";
   const dec = (x) => { try { return decodeURIComponent(x); } catch { return x; } };
@@ -744,6 +795,7 @@ function route() {
   scrollTo(0, 0);
   if (v === "estatisticas") { stFill(); loadStats(); }
   if (v === "deploys") { dpFill(); loadDeploys(); }
+  if (v === "atividade") loadAudit();
   if (dbx) openDbx(dec(sub[0]));
   if (v === "arquivos" && D) {
     const id = dec(sub[0] || ""), path = sub.slice(1).map(dec).join("/");

@@ -342,6 +342,7 @@ $$("[data-price]").forEach((inp) => {
       const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ price: v }) });
       if (!r.ok) throw 0;
       if (S) { S.en.price = v; costs(S); renderDays(); }
+      if (TR) { TR.price = v; trSummary(); renderMonths(); }
       toast("Valor do kWh salvo");
     } catch { toast("Não foi possível salvar o valor do kWh"); }
   });
@@ -380,13 +381,20 @@ function loginMode(setup) { // "primeiro acesso": só aparece quando o administr
   $("#login-pw").autocomplete = setup ? "new-password" : "current-password";
   $("#login-pw2w").hidden = $("#login-codew").hidden = !setup; $("#login-pw2").required = $("#login-code").required = setup;
   $("#login-btn").textContent = setup ? "Definir senha e entrar" : "Entrar";
+  otpMode(false);
+}
+function otpMode(on) { // senha certa numa conta com 2FA: pede o código do app
+  $("#login-otpw").hidden = !on; $("#login-otp").required = on;
+  if (!setupMode) $("#login-p").textContent = on ? "Senha conferida. Agora o código de 6 dígitos do seu app autenticador." : "Entre com seu usuário e senha.";
+  if (!on) $("#login-otp").value = "";
 }
 function showLogin() {
   $("#app").hidden = true; $("#login").hidden = false; document.body.removeAttribute("data-role");
   loginMode(false); $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = "";
+
   ($("#login-user").value ? $("#login-pw") : $("#login-user")).focus();
 }
-$("#login-user").addEventListener("input", () => { if (setupMode) loginMode(false); });
+$("#login-user").addEventListener("input", () => { if (setupMode || !$("#login-otpw").hidden) loginMode(false); });
 $("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const err = $("#login-err"); err.textContent = "";
@@ -396,11 +404,18 @@ $("#login-form").addEventListener("submit", async (e) => {
     if (pw !== $("#login-pw2").value) { err.textContent = "As senhas não são iguais."; $("#login-pw2").select(); return; }
   }
   try {
-    const body = setupMode ? { user, password: pw, code: $("#login-code").value.trim() } : { user, password: pw };
+    const otp = $("#login-otp").value.replace(/\s/g, "");
+    const body = setupMode ? { user, password: pw, code: $("#login-code").value.trim() } : { user, password: pw, otp };
     const r = await api(setupMode ? "/api/setup" : "/api/login", { method: "POST", body: JSON.stringify(body) });
     if (r.status === 409 && !setupMode && (await r.clone().json()).setup) { loginMode(true); $("#login-pw").value = ""; $("#login-pw").focus(); return; }
-    if (!r.ok) { err.textContent = await errMsg(r); if (!setupMode) $("#login-pw").select(); return; }
-    $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = ""; boot();
+    if (!r.ok) {
+      let j = {}; try { j = await r.json(); } catch {}
+      err.textContent = j.error || "erro inesperado";
+      if (j.otp && !setupMode) { const first = $("#login-otpw").hidden; otpMode(true); if (first) err.textContent = ""; $("#login-otp").value = ""; $("#login-otp").focus(); return; }
+      if (!setupMode) $("#login-pw").select();
+      return;
+    }
+    $("#login-pw").value = $("#login-pw2").value = $("#login-code").value = ""; otpMode(false); boot();
   } catch { err.textContent = "Não foi possível falar com o servidor."; }
 });
 $("#logout").addEventListener("click", async () => { await api("/api/logout", { method: "POST" }); location.reload(); });
@@ -417,12 +432,132 @@ for (const [id, op, t] of [["#pw-reboot", "reboot", { title: "Reiniciar o servid
   });
 }
 
+/* ---------- tendência (30 dias, /api/trend) e custo por mês ---------- */
+let TR = null, trRange = "1d", trBusy = false, trAt = 0;
+class TrendChart {
+  constructor(id, o) {
+    this.cv = $(id); this.ctx = this.cv.getContext("2d"); this.o = o; this.hover = null; this.dirty = true;
+    this.tip = h("div", { class: "tip" }); this.cv.parentElement.append(this.tip);
+    new ResizeObserver(() => { this.size(); this.draw(); }).observe(this.cv);
+    this.cv.addEventListener("pointermove", (e) => { this.hover = e.clientX - this.cv.getBoundingClientRect().left; this.draw(); });
+    this.cv.addEventListener("pointerleave", () => { this.hover = null; this.tip.style.opacity = 0; this.draw(); });
+  }
+  size() {
+    const r = this.cv.getBoundingClientRect(), d = devicePixelRatio || 1;
+    this.W = r.width; this.Hh = r.height; this.cv.width = Math.round(r.width * d); this.cv.height = Math.round(r.height * d);
+    this.ctx.setTransform(d, 0, 0, d, 0, 0);
+  }
+  draw() {
+    const { ctx, o } = this, W = this.W, Hh = this.Hh;
+    if (!W || !TR) return;
+    ctx.clearRect(0, 0, W, Hh);
+    const avg = TR[o.k], peak = TR[o.k + o.m], n = avg.length, vals = [...avg, ...peak].filter((v) => v != null);
+    if (!vals.length) { ctx.fillStyle = TXT; ctx.font = '12px "Geist", system-ui, sans-serif'; ctx.textBaseline = "middle"; ctx.fillText("Sem medições neste período ainda", 8, Hh / 2); return; }
+    let lo = o.zero ? 0 : Math.floor(Math.min(...vals) - 3), hi = o.max || nice(Math.max(...vals) * 1.12 || 1);
+    if (!o.zero && !o.max) hi = Math.ceil(Math.max(...vals) + 3);
+    const pt = 14, pb = 20, x = (i) => (i / (n - 1)) * W, y = (v) => pt + (1 - (v - lo) / (hi - lo || 1)) * (Hh - pt - pb);
+    ctx.font = '11px "Geist", system-ui, sans-serif'; ctx.textBaseline = "bottom";
+    for (let g = 0; g <= 3; g++) {
+      const v = lo + ((hi - lo) * g) / 3, yy = Math.round(y(v)) + 0.5;
+      ctx.strokeStyle = GRID; ctx.lineWidth = 1; ctx.setLineDash(g ? [3, 5] : []);
+      ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(W, yy); ctx.stroke(); ctx.fillStyle = TXT; ctx.fillText(o.axis(v), 8, yy - 3);
+    }
+    ctx.setLineDash([]); ctx.textBaseline = "top";
+    const ticks = trRange === "1d" ? 4 : trRange === "7d" ? 7 : 5;
+    for (let t = 0; t <= ticks; t++) { // datas embaixo
+      const i = Math.round((t / ticks) * (n - 1)), lbl = trLabel(TR.t0 + i * TR.step, true), tw = ctx.measureText(lbl).width;
+      ctx.fillStyle = TXT; ctx.fillText(lbl, Math.max(0, Math.min(W - tw, x(i) - tw / 2)), Hh - pb + 6);
+    }
+    const line = (a, dash, color, fill) => { // trechos sem medição ficam em branco
+      ctx.setLineDash(dash); ctx.strokeStyle = color; ctx.lineWidth = dash.length ? 1 : 1.8; ctx.lineJoin = "round";
+      let run = [];
+      const flush = () => {
+        if (!run.length) return;
+        ctx.beginPath(); run.forEach(([i, v], j) => (j ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v))));
+        if (run.length === 1) ctx.lineTo(x(run[0][0]) + 1, y(run[0][1]));
+        ctx.stroke();
+        if (fill) {
+          ctx.lineTo(x(run[run.length - 1][0]), Hh - pb); ctx.lineTo(x(run[0][0]), Hh - pb); ctx.closePath();
+          const g = ctx.createLinearGradient(0, pt, 0, Hh - pb); g.addColorStop(0, "rgba(255,255,255,.14)"); g.addColorStop(1, "rgba(255,255,255,0)");
+          ctx.fillStyle = g; ctx.fill();
+        }
+        run = [];
+      };
+      a.forEach((v, i) => (v == null ? flush() : run.push([i, v]))); flush(); ctx.setLineDash([]);
+    };
+    line(peak, [3, 4], C2, false); line(avg, [], C1, true);
+    if (this.hover != null) {
+      const i = Math.max(0, Math.min(n - 1, Math.round((this.hover / W) * (n - 1)))), xx = Math.round(x(i)) + 0.5;
+      ctx.strokeStyle = "rgba(255,255,255,.25)"; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(xx, 0); ctx.lineTo(xx, Hh - pb); ctx.stroke();
+      if (avg[i] != null) { ctx.fillStyle = "#000"; ctx.strokeStyle = C1; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(xx, y(avg[i]), 4, 0, 7); ctx.fill(); ctx.stroke(); }
+      this.tip.replaceChildren(...(avg[i] == null ? [h("div", {}, "Sem medição")] : [h("div", {}, `Média ${o.fmt(avg[i])}`), h("div", {}, `Pico ${o.fmt(peak[i])}`)]),
+        ...(o.k === "w" && TR.kwh[i] != null ? [h("div", {}, `${nf3.format(TR.kwh[i])} kWh · ${money(TR.kwh[i] * TR.price)}`)] : []),
+        h("small", {}, trLabel(TR.t0 + i * TR.step, false)));
+      const tw = this.tip.offsetWidth; this.tip.style.transform = `translate(${Math.max(4, Math.min(W - tw - 4, xx - tw / 2))}px, 6px)`; this.tip.style.opacity = 1;
+    }
+  }
+}
+function trLabel(ts, short) {
+  const d = new Date(ts * 1000), p = (v) => String(v).padStart(2, "0"), hm = `${p(d.getHours())}:${p(d.getMinutes())}`, dm = `${p(d.getDate())}/${p(d.getMonth() + 1)}`;
+  if (short) return trRange === "1d" ? hm : dm;
+  const e = new Date((ts + TR.step) * 1000);
+  return `${dm} ${hm}–${p(e.getHours())}:${p(e.getMinutes())}`;
+}
+const trCharts = [
+  new TrendChart("#t-w", { k: "w", m: "m", zero: true, axis: (v) => `${nf0.format(v)} W`, fmt: fW }),
+  new TrendChart("#t-cpu", { k: "cpu", m: "m", max: 100, zero: true, axis: (v) => `${nf0.format(v)}%`, fmt: (v) => `${nf1.format(v)}%` }),
+  new TrendChart("#t-temp", { k: "temp", m: "m", axis: (v) => `${nf0.format(v)} °C`, fmt: (v) => `${nf1.format(v)} °C` }),
+];
+function trSummary() {
+  const mean = (a) => { const v = a.filter((x) => x != null); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
+  const peak = (a) => { const v = a.filter((x) => x != null); return v.length ? Math.max(...v) : null; };
+  const kwh = TR.kwh.reduce((s, x) => s + (x || 0), 0), w = mean(TR.w), c = mean(TR.cpu), t = peak(TR.tempm);
+  $("#tr-w-s").textContent = w == null ? "—" : `média ${fW(w)} · ${money(kwh * TR.price)}`;
+  $("#tr-cpu-s").textContent = c == null ? "—" : `média ${nf0.format(c)}% · pico ${nf0.format(peak(TR.cpum))}%`;
+  $("#tr-temp-s").textContent = t == null ? "—" : `média ${nf0.format(mean(TR.temp))} °C · pico ${nf0.format(t)} °C`;
+}
+function renderMonths() {
+  const box = $("#months"), ms = TR.months.slice(-12);
+  if (!ms.length) { box.replaceChildren(h("div", { class: "muted small" }, "Ainda sem um dia completo de medição.")); $("#months-note").textContent = ""; return; }
+  const now = new Date(), cur = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate(), el = (now - new Date(now.getFullYear(), now.getMonth(), 1)) / 86400000;
+  const proj = (k) => (el > 0.5 ? (k / el) * dim : k); // projeção do mês corrente pelo ritmo até agora
+  const mx = Math.max(...ms.map((m) => (m.m === cur ? proj(m.k) : m.k)), 0.001), MES = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
+  box.replaceChildren(...ms.map((m) => {
+    const [y, mo] = m.m.split("-"), isCur = m.m === cur, lbl = `${MES[+mo - 1]}${y.slice(2) !== String(now.getFullYear()).slice(2) ? "/" + y.slice(2) : ""}`;
+    const bar = h("i"), d = h("div", { class: "day" + (isCur ? " today" : "") }, ...(isCur ? [h("i", { class: "proj" })] : []), bar, h("span", {}, lbl),
+      h("div", { class: "tip" }, `${MES[+mo - 1]}/${y}`, h("small", {}, `${money(m.k * TR.price)} · ${nf1.format(m.k)} kWh`), ...(isCur ? [h("small", {}, `projeção ${money(proj(m.k) * TR.price)}`)] : [])));
+    d.dataset.h = m.k / mx; if (isCur) d.dataset.p = proj(m.k) / mx;
+    return d;
+  }));
+  requestAnimationFrame(() => requestAnimationFrame(() => $$(".day", box).forEach((d) => {
+    $("i:not(.proj)", d).style.transform = `scaleY(${d.dataset.h})`;
+    const p = $("i.proj", d); if (p) { p.style.height = `${d.dataset.p * 100}%`; p.style.width = "100%"; p.style.transform = "none"; }
+  })));
+  const tot = ms.reduce((s, m) => s + m.k, 0);
+  $("#months-note").textContent = `${ms.length} ${ms.length === 1 ? "mês" : "meses"} · ${money(tot * TR.price)} no total`;
+}
+async function loadTrend(force) {
+  if (trBusy || (!force && Date.now() - trAt < 60000 && TR && TR.range === trRange)) return;
+  trBusy = true;
+  try {
+    const r = await api(`/api/trend?range=${trRange}`); if (!r.ok) return;
+    TR = await r.json(); TR.range = trRange; trAt = Date.now();
+    trCharts.forEach((c) => c.draw()); trSummary(); renderMonths();
+  } catch { /* tenta de novo na próxima vez */ } finally { trBusy = false; }
+}
+$("#tr-range").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  $$("button", $("#tr-range")).forEach((x) => x.classList.toggle("on", x === b)); trRange = b.dataset.r; loadTrend(true);
+});
+setInterval(() => { if (!document.hidden && !$("#v-energia").hidden) loadTrend(true); }, 300000);
+
 /* ---------- rotas ---------- */
-const TITLES = { geral: "Visão geral", energia: "Energia", sistema: "Sistema", arquivos: "Arquivos", atalhos: "Atalhos" };
+const TITLES = { geral: "Visão geral", energia: "Energia", sistema: "Sistema", arquivos: "Arquivos", atalhos: "Atalhos", atividade: "Atividade" };
 const seen = new Set();
 function route() {
   let v = TITLES[location.hash.slice(1)] ? location.hash.slice(1) : "geral";
-  if (ME.role !== "admin" && v === "arquivos") { v = "geral"; history.replaceState(null, "", "#geral"); }
+  if (ME.role !== "admin" && (v === "arquivos" || v === "atividade")) { v = "geral"; history.replaceState(null, "", "#geral"); }
   $$(".view").forEach((s) => { s.hidden = s.id !== "v-" + v; });
   $$("#nav a").forEach((a) => a.classList.toggle("on", a.dataset.v === v));
   $("#title").textContent = TITLES[v]; document.title = `${TITLES[v]} · homelabOS`;
@@ -433,8 +568,9 @@ function route() {
   }
   charts.forEach((c) => { c.dirty = true; c.hi = null; if (c.cv.closest("#v-" + v)) c.intro = performance.now(); });
   if (v === "arquivos") loadDir(cwd);
-  if (v === "energia") loadHistory().catch(() => {});
+  if (v === "energia") { loadHistory().catch(() => {}); loadTrend(false); }
   if (v === "atalhos") renderApps();
+  if (v === "atividade") loadAudit();
   if (S) render(S);
   scrollTo(0, 0);
 }
@@ -697,6 +833,73 @@ async function openWake(a) {
 }
 addEventListener("pageshow", () => { waking++; $("#wake").hidden = true; });
 
+/* ---------- verificação em duas etapas (TOTP) ---------- */
+function renderTfa() {
+  const on = !!ME.totp, tag = $("#tfa-tag");
+  tag.textContent = on ? "2FA ligado" : "Só senha"; tag.classList.toggle("on", on);
+  $("#tfa-btn").textContent = on ? "Desligar verificação em duas etapas" : "Ligar verificação em duas etapas";
+  $("#tfa-note").textContent = on ? "Cada entrada pede a senha e um código do seu app autenticador. Perdeu o celular? No terminal do servidor: homelabos -c homelab.conf --2fa-off " + ME.user
+    : "Além da senha, pede um código de 6 dígitos de um app autenticador (Google Authenticator, Aegis, 1Password, Bitwarden…).";
+}
+function tfaDialog() {
+  const d = $("#dlg-2fa"), f = $("#tfa-form"), pw = $("#tfa-pw"), cd = $("#tfa-c"), err = $("#tfa-e");
+  const off = !!ME.totp;
+  let step = off ? "disable" : "begin";
+  const show = () => {
+    err.textContent = "";
+    $("#tfa-pww").hidden = step === "enable"; $("#tfa-cw").hidden = step === "begin"; $("#tfa-sec").hidden = step !== "enable";
+    $("#tfa-t").textContent = off ? "Desligar a verificação em duas etapas" : "Ligar a verificação em duas etapas";
+    $("#tfa-p").textContent = step === "begin" ? "Confirme sua senha para gerar a chave."
+      : step === "enable" ? "No app autenticador, adicione uma conta com esta chave (ou toque em “Abrir no app” no celular). Depois digite o código que aparecer."
+      : "Digite sua senha e um código atual do app.";
+    $("#tfa-ok").textContent = step === "begin" ? "Gerar chave" : step === "enable" ? "Ativar" : "Desligar";
+    $("#tfa-ok").className = "btn " + (step === "disable" ? "danger" : "primary");
+    (step === "enable" ? cd : pw).focus();
+  };
+  pw.value = cd.value = "";
+  f.onsubmit = async (e) => {
+    if (e.submitter && e.submitter.value !== "ok") return;
+    e.preventDefault();
+    const body = { password: pw.value, code: cd.value.replace(/\s/g, "") };
+    try {
+      const r = await api(`/api/2fa/${step}`, { method: "POST", body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { err.textContent = j.error || "erro inesperado"; if (r.status === 410) { step = "begin"; show(); } return; }
+      if (step === "begin") {
+        $("#tfa-code").textContent = j.secret.replace(/(.{4})/g, "$1 ").trim();
+        $("#tfa-open").href = j.uri; $("#tfa-copy").onclick = () => navigator.clipboard.writeText(j.secret).then(() => toast("Chave copiada"), () => toast("Selecione e copie a chave"));
+        pw.value = ""; step = "enable"; show(); return;
+      }
+      d.close();
+      ME.totp = step === "enable" ? 1 : 0; renderTfa();
+      toast(ME.totp ? "Verificação em duas etapas ligada" : "Verificação em duas etapas desligada");
+    } catch { err.textContent = "Não foi possível falar com o servidor."; }
+  };
+  d.showModal(); show();
+}
+$("#tfa-btn").addEventListener("click", tfaDialog);
+
+/* ---------- atividade (log de auditoria; só o administrador) ---------- */
+const AU_NAMES = { login: "Entrou", "login-falhou": "Falha ao entrar", logout: "Saiu", "primeiro-acesso": "Primeiro acesso", "convite-falhou": "Código de convite errado",
+  "convite-armado": "Convite aberto", "senha-gestor": "Senha do gestor trocada", "2fa-ligado": "2FA ligado", "2fa-desligado": "2FA desligado", "2fa-falhou": "Falha no 2FA",
+  poweroff: "Desligou o servidor", reboot: "Reiniciou o servidor", tarifa: "Tarifa alterada", atalhos: "Atalhos alterados", "arquivo-enviado": "Arquivo enviado",
+  "arquivo-renomeado": "Renomeou", "arquivo-excluido": "Excluiu", "pasta-criada": "Pasta criada" };
+let audit = [];
+async function loadAudit() {
+  try { audit = (await (await api("/api/audit?n=500")).json()).entries || []; } catch { audit = []; }
+  renderAudit();
+}
+function renderAudit() {
+  const q = $("#au-filter").value.trim().toLowerCase(), box = $("#au-list");
+  const rows = audit.filter((e) => !q || [e.user, e.ip, e.action, AU_NAMES[e.action] || "", e.detail].join(" ").toLowerCase().includes(q));
+  box.replaceChildren(...(rows.length ? rows.map((e) => h("div", { class: "au-row" + (/falhou/.test(e.action) ? " bad" : ""), role: "listitem" },
+    h("span", { class: "t" }, fDate(e.ts)), h("span", {}, e.user), h("span", { class: "a" }, AU_NAMES[e.action] || e.action),
+    h("span", { class: "hide-s" }, e.detail), h("span", { class: "ip hide-s" }, e.ip)))
+    : [h("div", { class: "empty" }, h("b", {}, q ? "Nada com esse filtro" : "Nenhuma atividade ainda"), q ? "" : "Entradas, arquivos e mudanças no painel aparecem aqui.")]));
+}
+$("#au-filter").addEventListener("input", renderAudit);
+$("#au-reload").addEventListener("click", loadAudit);
+
 /* ---------- início ---------- */
 function tick() { $("#clock").textContent = new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }); }
 setInterval(tick, 10000); tick();
@@ -707,6 +910,7 @@ async function boot() {
   document.body.dataset.role = ME.role;
   $("#side-user").textContent = `${ME.user} · ${ME.role === "admin" ? "Administrador" : "Gestão do servidor"}`;
   $$("[data-price]").forEach((i) => { i.readOnly = ME.role !== "admin"; });
+  renderTfa();
   $("#login").hidden = true; $("#app").hidden = false;
   if (booted) { connect(); route(); return; }
   booted = true;

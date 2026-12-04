@@ -28,6 +28,7 @@
     <symbol id="i-ext" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></symbol>
+    <symbol id="i-log" viewBox="0 0 24 24"><path d="M6 3.5h9l3.5 3.5v13.5H6zM9 10h6.5M9 13.5h6.5M9 17h4"/></symbol>
     <symbol id="i-newfolder" viewBox="0 0 24 24"><path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l2 2.5h8.5A1.5 1.5 0 0 1 21 10v8.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5zM12 11.5v5M9.5 14h5"/></symbol>
   </defs>
 </svg>
@@ -54,6 +55,10 @@
       <span>Código de convite</span>
       <input id="login-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="12">
     </label>
+    <label class="field" id="login-otpw" hidden>
+      <span>Código do app autenticador</span>
+      <input id="login-otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]*" maxlength="7" spellcheck="false">
+    </label>
     <p class="form-error" id="login-err" role="alert"></p>
     <button class="btn primary block" id="login-btn" type="submit">Entrar</button>
   </form>
@@ -71,6 +76,7 @@
       <a href="#sistema" data-v="sistema"><svg class="ic"><use href="#i-chip"/></svg><span>Sistema</span></a>
       <a href="#arquivos" data-v="arquivos" data-admin><svg class="ic"><use href="#i-folder"/></svg><span>Arquivos</span></a>
       <a href="#atalhos" data-v="atalhos"><svg class="ic"><use href="#i-grid"/></svg><span>Atalhos</span></a>
+      <a href="#atividade" data-v="atividade" data-admin><svg class="ic"><use href="#i-log"/></svg><span>Atividade</span></a>
     </nav>
     <div class="side-foot">
       <div class="host">
@@ -195,6 +201,23 @@
           <div class="card-h"><span>Últimos 31 dias</span><span class="muted small" id="days-note"></span></div>
           <div class="days" id="days"></div>
         </article>
+        <article class="card full reveal">
+          <div class="card-h"><span>Tendência</span>
+            <div class="seg" id="tr-range" role="group" aria-label="Período da tendência">
+              <button data-r="1d" class="on">24 h</button><button data-r="7d">7 dias</button><button data-r="30d">30 dias</button>
+            </div>
+          </div>
+          <div class="trend-grid">
+            <div><div class="tr-h"><span>Potência</span><b id="tr-w-s">—</b></div><div class="chart-wrap"><canvas id="t-w"></canvas></div></div>
+            <div><div class="tr-h"><span>Processador</span><b id="tr-cpu-s">—</b></div><div class="chart-wrap"><canvas id="t-cpu"></canvas></div></div>
+            <div><div class="tr-h"><span>Temperatura</span><b id="tr-temp-s">—</b></div><div class="chart-wrap"><canvas id="t-temp"></canvas></div></div>
+          </div>
+          <p class="muted small" id="tr-note">Linha cheia: média. Linha tracejada: pico. Guardado por 30 dias em <code>data/trend.bin</code>.</p>
+        </article>
+        <article class="card full reveal">
+          <div class="card-h"><span>Custo por mês</span><span class="muted small" id="months-note"></span></div>
+          <div class="days months" id="months"></div>
+        </article>
       </div>
     </section>
 
@@ -233,6 +256,13 @@
             <span class="muted small">Desligado, só volta apertando o botão de ligar na máquina.</span>
           </div>
         </article>
+        <article class="card full reveal" id="sec-card">
+          <div class="card-h"><span>Segurança da conta</span><span class="tag" id="tfa-tag">—</span></div>
+          <div class="power-row">
+            <button class="btn" id="tfa-btn">Ligar verificação em duas etapas</button>
+            <span class="muted small" id="tfa-note">Além da senha, pede um código de 6 dígitos de um app autenticador (Google Authenticator, Aegis, 1Password, Bitwarden…).</span>
+          </div>
+        </article>
         <article class="card full reveal">
           <div class="card-h"><span>Discos</span></div>
           <div class="disk-list big" data-disks></div>
@@ -255,6 +285,21 @@
         <div class="f-head"><span>Nome</span><span class="r">Tamanho</span><span class="r hide-s">Modificado</span><span></span></div>
         <div class="f-list" id="f-list" role="list"></div>
         <div class="drop-hint" aria-hidden="true"><svg class="ic"><use href="#i-up"/></svg><b>Solte para enviar</b><span id="drop-to"></span></div>
+      </article>
+    </section>
+
+    <!-- atividade (log de auditoria) -->
+    <section class="view" id="v-atividade" hidden>
+      <article class="card files reveal">
+        <div class="files-top">
+          <span class="muted small" id="au-note">Quem entrou, quem errou a senha e o que foi feito no painel. Os mais recentes primeiro.</span>
+          <div class="files-tools">
+            <label class="search"><svg class="ic s"><use href="#i-search"/></svg><input id="au-filter" placeholder="Filtrar" aria-label="Filtrar atividade"></label>
+            <button class="btn" id="au-reload">Atualizar</button>
+          </div>
+        </div>
+        <div class="au-head"><span>Quando</span><span>Quem</span><span>Ação</span><span class="hide-s">Detalhe</span><span class="hide-s r">IP</span></div>
+        <div class="au-list" id="au-list" role="list"></div>
       </article>
     </section>
 
@@ -288,6 +333,20 @@
     <label class="check" id="dlg-input-3w" hidden><input type="checkbox" id="dlg-input-c"><span><b id="dlg-input-l3"></b><small id="dlg-input-h3"></small></span></label>
     <p class="form-error" id="dlg-input-e" role="alert"></p>
     <div class="dlg-b"><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="ok" id="dlg-input-ok"></button></div>
+  </form>
+</dialog>
+<dialog id="dlg-2fa">
+  <form method="dialog" class="dlg" id="tfa-form">
+    <h2 id="tfa-t">Verificação em duas etapas</h2>
+    <p class="muted" id="tfa-p"></p>
+    <div class="tfa-secret" id="tfa-sec" hidden>
+      <code id="tfa-code"></code>
+      <div class="tfa-acts"><button type="button" class="btn" id="tfa-copy">Copiar chave</button><a class="btn" id="tfa-open" href="#">Abrir no app</a></div>
+    </div>
+    <label class="field" id="tfa-pww"><span>Sua senha</span><input type="password" id="tfa-pw" autocomplete="current-password"></label>
+    <label class="field" id="tfa-cw" hidden><span>Código de 6 dígitos</span><input id="tfa-c" inputmode="numeric" autocomplete="one-time-code" maxlength="7"></label>
+    <p class="form-error" id="tfa-e" role="alert"></p>
+    <div class="dlg-b"><button class="btn" value="cancel" formnovalidate>Cancelar</button><button class="btn primary" value="ok" id="tfa-ok">Continuar</button></div>
   </form>
 </dialog>
 <dialog id="dlg-confirm">

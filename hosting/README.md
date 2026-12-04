@@ -18,10 +18,11 @@ visitante ──▶ cloudflared (túnel "hosting") ──▶ proxy contador :<po
 ## Login, papéis e quem pode rodar comandos
 - **Login**: o do homelabOS. A Hospedagem pergunta às portas de `dash_ports` quem é o dono do cookie `hl` e qual o papel (`admin` ou `gestor`). Não há contas próprias.
 - **Token de API** (`data/api_token`, 0600): `Authorization: Bearer <token>` age como o administrador (`admin=` do `hosting.conf`, igual ao `admin=` do `homelab.conf`). Só vale na porta do painel; pelo túnel público só entra `/hook/`.
+- **HTTPS**: com `behind_proxy=1` atrás de Caddy ou Tailscale Serve o cookie ganha `Secure` e o IP do cliente vem do proxy. Veja [`../docs/HTTPS.md`](../docs/HTTPS.md) e `deploy/https.sh`. O segundo fator (TOTP) é o do login do homelabOS.
 - **Privado x compartilhado**: cada app, banco e domínio é "só meu" ou "de todos". Um app compartilhado só liga banco e domínio compartilhados.
 - **Comandos no servidor**: build e início "direto no servidor" só para o administrador e para quem estiver em `native_users=`. Os demais ficam só com container (Dockerfile); o painel e o servidor impõem isso.
 - **Sandbox** (`sandbox=1`, padrão): apps nativos e seus builds rodam com Landlock: sistema só leitura, `HOME` próprio, escrita só na pasta do app e em `/tmp`, `no_new_privs`. `data/`, `~/.cloudflared`, `~/.ssh` e `sudo` ficam inacessíveis. Veja os limites em [`../SECURITY.md`](../SECURITY.md).
-- **Reinício automático**: app que cai volta com espera crescente (2, 4, 8… até 30 s). Um build por vez. Deploy novo reinicia o app (sem zero-downtime).
+- **Reinício automático**: app que cai volta com espera crescente (2, 4, 8… até 30 s). Um build por vez. Deploy novo não derruba o app: veja [Deploy sem downtime e rollback](#deploy-sem-downtime-e-rollback).
 
 ## Projetos por arquivo (zip / tar.gz)
 Em "Nova aplicação" escolha **Arquivo (zip)**, selecione o arquivo (até 500 MB) e o servidor extrai, entende a estrutura e sobe.
@@ -92,6 +93,33 @@ Em **Bancos → Explorar**: lista de tabelas (com linhas estimadas), **Dados** (
 A seção **Deploys** reúne, de todas as aplicações que você vê, cada deploy (manual, webhook, verificação ou envio de arquivo) com resultado, commit, duração e quando, mais os que estão em andamento. Clique numa linha para ler o **log daquele deploy**: o `deploy.log` é sobrescrito a cada build, então uma cópia de cada um fica em `apps/<id>/deploys/<instante>.log` (os **30** mais recentes por app; o `history.tsv` não é podado).
 API: `GET /api/deploys?app=&limit=`, `GET /api/deploy/log?id=&ts=`.
 
+## Deploy sem downtime e rollback
+Cada deploy vira uma **versão** (release) separada: `apps/<id>/rel/<n>/` com o código já construído (apps nativos) ou a imagem
+`localhost/hs-<id>:<n>` (containers). A versão no ar continua atendendo enquanto a nova é construída.
+1. Terminado o build, a versão nova sobe **ao lado** da atual, numa outra porta interna (container `hs-<id>-<n>`).
+2. O servidor espera ela responder HTTP (qualquer resposta conta) por até `health_timeout` segundos (padrão 60). App que
+   continua rodando sem nunca responder HTTP (um worker, por exemplo) é promovido assim mesmo, com um aviso no log.
+3. A porta pública não fecha: o proxy só passa a mandar as conexões novas para a porta interna nova. A versão anterior recebe
+   SIGTERM 5 s depois (as conexões em andamento terminam) e SIGKILL 12 s depois disso.
+4. Se a versão nova cai antes de responder, o deploy dá erro, ela é descartada e **a anterior continua no ar**.
+
+As **3** versões mais recentes ficam guardadas (a no ar e a que está encerrando nunca são apagadas). Em **Deploys**, as linhas
+com versão guardada ganham o botão **Voltar**: o rollback sobe aquela versão do mesmo jeito, sem build e sem downtime, e fica no
+histórico (origem "Rollback") e na Atividade. Depois de um rollback o **deploy automático fica pausado** (webhook e verificação
+são ignorados, para o próximo push não desfazer a volta) até o próximo deploy manual. API: `POST /api/app/rollback?id=&rel=`.
+
+Apps criados antes desta versão continuam rodando de `src/` (versão 0) até o primeiro deploy novo.
+
+## Logs ao vivo
+No diálogo **Logs**, as abas Deploy e Execução chegam ao vivo por Server-Sent Events (`GET /api/app/stream?id=&which=deploy|run`):
+primeiro os últimos 16 KB, depois cada linha nova em menos de meio segundo. Quando um deploy novo recomeça o `deploy.log` (ou o
+`run.log` gira), a tela recomeça junto. Cada conexão dura até 30 min (o navegador reconecta sozinho) e há no máximo 24 abertas;
+se o EventSource não conectar, o painel volta a buscar o log a cada 1,5 s.
+
+## Atividade (log de auditoria)
+A seção **Atividade** mostra quem fez o quê e quando: deploys (inclusive os do GitHub, por webhook ou verificação), criação e exclusão de apps, bancos, buckets e domínios, consultas SQL (só o verbo e o tamanho, nunca o texto), webhooks e configurações. Ações pelo token de API aparecem como `<admin> (API)`. O administrador vê tudo; os demais, só o que eles mesmos fizeram. Fica em `data/audit.log` (0600, guarda uma geração ao passar de 1 MB). O log do homelabOS (logins, códigos de dois fatores errados, desligar/reiniciar, arquivos) é separado e aparece no painel dele.
+API: `GET /api/audit?n=`.
+
 ## Buckets (arquivos e imagens)
 A seção **Arquivos** guarda arquivos de qualquer tipo em buckets (`data/buckets/<id>/`), privados ou compartilhados como o resto: pastas, envio de vários arquivos ou de uma pasta inteira (arrastar e soltar), miniaturas de imagem, visualização de imagem/vídeo/áudio/PDF/texto, renomear/mover, baixar e apagar. Até 2 GB por arquivo.
 - **Público na rede local** (opcional, por bucket): `GET /b/<bucket>/<caminho>` abre o arquivo **sem login** para quem alcança a porta do painel (LAN/Tailscale). **Nunca pelo túnel**: pedidos com `Cf-Connecting-Ip`/`X-Forwarded-*` só alcançam `/hook/`.
@@ -107,11 +135,11 @@ A seção **Arquivos** guarda arquivos de qualquer tipo em buckets (`data/bucket
 - API: `GET /api/bucket/list|file`, `POST /api/bucket/create|update|delete|upload|rm|mv|mkdir` (o token de bucket só vale em `list`, `file`, `upload`, `rm`, `mv`, `mkdir`).
 
 ## Configuração (`hosting.conf`)
-Veja [`hosting.conf.example`](hosting.conf.example): `port`, `bind` (padrão `127.0.0.1`), `web`, `data`, `dash_ports`, `admin`, `native_users`, `cert_domain`, `tunnel`, `sandbox`, `behind_proxy`.
+Veja [`hosting.conf.example`](hosting.conf.example): `port`, `bind` (padrão `127.0.0.1`), `web`, `data`, `dash_ports`, `admin`, `native_users`, `cert_domain`, `tunnel`, `sandbox`, `behind_proxy`, `health_timeout`.
 
 ## Pastas (dentro de `data/`, 0700)
 ```
-apps/<id>/app.conf  src/  deploy.log  deploys/<instante>.log  run.log  history.tsv  data/  home/  stats.tsv  stats.cur  top-<dia>.tsv
+apps/<id>/app.conf  src/  rel/<n>/  rel/<n>.meta  deploy.log  deploys/<instante>.log  run.log  history.tsv  data/  home/  stats.tsv  stats.cur  top-<dia>.tsv
 stats.salt  api_token  pgpass  mysql.cnf  dbs/<id>.conf  buckets/<id>.conf  buckets/<id>/  domains.conf  settings.conf  tunnel.id  tunnel.yml  tunnel.log
 ```
 

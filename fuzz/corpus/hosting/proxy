@@ -1,0 +1,8 @@
+GET /page HTTP/1.1
+Host: a.example
+Cookie: a=1; hl=0123456789abcdef0123456789abcdef; b=2
+Cf-Connecting-Ip: 203.0.113.9
+Cf-IPCountry: br
+Upgrade: websocket
+Connection: Upgrade
+
