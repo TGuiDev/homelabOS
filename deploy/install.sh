@@ -24,13 +24,14 @@ step "homelabOS"
 rm -rf /opt/homelabos/homelabos && install -d /opt/homelabos/homelabos
 install -m 755 "$R/homelabos/homelabos" /opt/homelabos/homelabos/homelabos
 cp -r "$R/homelabos/web" /opt/homelabos/homelabos/web
+chmod -R u=rwX,go=rX /opt/homelabos/homelabos/web  # legível pelo serviço, qualquer que seja o umask de quem instala
 if [ ! -e /etc/homelabos/homelab.conf ]; then
   read -rp "IP onde o painel vai escutar (ex.: 192.168.1.10; vazio = só neste computador): " B; B=${B:-127.0.0.1}
   read -rp "Nome do administrador [admin]: " A; A=${A:-admin}
   H=$("$R/homelabos/homelabos" --hash)
   install -d -m 755 /srv/compartilhado; chown "$U" /srv/compartilhado
-  umask 077
-  cat > /etc/homelabos/homelab.conf <<CONF
+  # umask 077 só na criação da config (num subshell): fora dele, a cópia da web da Hospedagem saía 0700 e dava 404
+  (umask 077; cat > /etc/homelabos/homelab.conf <<CONF
 port=80
 bind=$B
 admin=$A
@@ -39,6 +40,7 @@ root=/srv/compartilhado
 web=/opt/homelabos/homelabos/web
 data=/var/lib/homelabos/os
 CONF
+  )
   chown root:"$U" /etc/homelabos/homelab.conf; chmod 640 /etc/homelabos/homelab.conf
 fi
 sed "s/@USER@/$U/" "$R/deploy/homelabos.service" > /etc/systemd/system/homelabos.service
@@ -53,10 +55,11 @@ if [ $HOST = 1 ]; then
   rm -rf /opt/homelabos/hosting && install -d /opt/homelabos/hosting
   install -m 755 "$R/hosting/hosting" /opt/homelabos/hosting/hosting
   cp -r "$R/hosting/web" /opt/homelabos/hosting/web
+  chmod -R u=rwX,go=rX /opt/homelabos/hosting/web
   install -d -m 700 -o "$U" /var/lib/homelabos/hosting
   if [ ! -e /etc/homelabos/hosting.conf ]; then
     A=$(sed -n 's/^admin=//p' /etc/homelabos/homelab.conf); B=$(sed -n 's/^bind=//p' /etc/homelabos/homelab.conf)
-    cat > /etc/homelabos/hosting.conf <<CONF
+    (umask 077; cat > /etc/homelabos/hosting.conf <<CONF
 port=8430
 bind=$B
 web=/opt/homelabos/hosting/web
@@ -64,6 +67,7 @@ data=/var/lib/homelabos/hosting
 dash_ports=$(sed -n 's/^port=//p' /etc/homelabos/homelab.conf)
 admin=$A
 CONF
+    )
     chown root:"$U" /etc/homelabos/hosting.conf; chmod 640 /etc/homelabos/hosting.conf
   fi
   step "Administrador dos bancos (senha em /var/lib/homelabos/hosting, fora do alcance dos apps)"
