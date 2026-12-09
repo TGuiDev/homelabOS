@@ -29,10 +29,26 @@ class H(http.server.BaseHTTPRequestHandler):
         u = "ana" if "hl=" + "a"*32 in c else "beto" if "hl=" + "b"*32 in c else None
         b = ('{"ok":1,"user":"%s","role":"%s"}' % (u, "admin" if u == "ana" else "gestor")) if u else '{"error":"faça login"}'
         s.send_response(200 if u else 401); s.send_header("Content-Length", str(len(b.encode()))); s.end_headers(); s.wfile.write(b.encode())
+    def do_POST(s): # login/logout do painel: ana/senha-ana entra; "dois" pede 2FA (123456); registra o que chegou em dash.log
+        import json
+        raw = s.rfile.read(int(s.headers.get("Content-Length", 0) or 0))
+        open(sys.argv[2], "a").write("%s xhr=%s xff=%s cookie=%s\n" % (s.path, s.headers.get("X-Requested-With"), s.headers.get("X-Forwarded-For"), s.headers.get("Cookie")))
+        code, b, ck = 401, '{"error":"Usuário ou senha incorretos."}', None
+        if s.headers.get("X-Requested-With") != "homelabos": code, b = 403, '{"error":"origem não permitida"}'
+        elif s.path == "/api/logout": code, b, ck = 200, '{"ok":1}', "hl=; Path=/; Max-Age=0"
+        elif s.path == "/api/login":
+            j = json.loads(raw or b"{}")
+            if j.get("user") == "ana" and j.get("password") == "senha-ana": code, b, ck = 200, '{"ok":1}', "hl=" + "a"*32 + "; Path=/; HttpOnly; SameSite=Strict"
+            elif j.get("user") == "dois" and j.get("password") == "x":
+                if j.get("otp") == "123456": code, b, ck = 200, '{"ok":1}', "hl=" + "b"*32 + "; Path=/"
+                else: b = '{"error":"Digite o código de dois fatores.","otp":1}'
+        s.send_response(code)
+        if ck: s.send_header("Set-Cookie", ck)
+        s.send_header("Content-Length", str(len(b.encode()))); s.end_headers(); s.wfile.write(b.encode())
     def log_message(*a): pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 EOF
-python3 "$T/dash.py" $DASH &
+python3 "$T/dash.py" $DASH "$T/dash.log" &
 
 # "GitHub" local: acme/site.git com um app python que responde a versão
 mkdir -p "$T/gh/acme/site.git" && cd "$T/gh/acme/site.git" && git init -q -b main . && git config user.email t@t && git config user.name t
@@ -112,6 +128,8 @@ native_users=beto
 git_base=file://$T/gh/
 cf_api=http://127.0.0.1:18099
 health_timeout=3
+admin_host=adm.example
+panel_url=https://painel.example
 EOF
 "$T/hosting" -c "$T/hosting.conf" 2>"$T/err.log" & sleep 1.5
 
@@ -426,6 +444,15 @@ else echo "skip sandbox (kernel sem Landlock)"; fi
 
 check "Cloudflare: registro que já existe e aponta para outro lugar não é sobrescrito" 'api beto POST /api/app/save "name=Tomada&scope=private&source=zip&host=taken.example.com" | grep -q "aponta para outro lugar" && ! grep -q "PUT /zones/zone123/dns_records/r9" "$T/cfapi.log"'
 check "só o administrador muda as configurações globais" 'api beto POST /api/settings "hook_host=hooks.example.com" | grep -q "Só o administrador"'
+lg() { curl -s -m 10 -D "$T/lg.h" -X POST -H "X-Requested-With: hosting" "$@" "http://127.0.0.1:$PORT/api/login"; }
+check "login próprio: conta do painel entra e o cookie hl (sem Secure fora do túnel) fica neste endereço" 'lg --data "{\"user\":\"ana\",\"password\":\"senha-ana\",\"otp\":\"\"}" | grep -q "\"ok\":1" && grep -qi "^set-cookie: hl=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800" "$T/lg.h" && ! grep -qi "secure" "$T/lg.h" && tail -1 "$T/dash.log" | grep -q "^/api/login xhr=homelabos xff=127.0.0.1 "'
+check "login próprio: senha errada devolve 401 com a mensagem do painel, sem cookie" '[ "$(lg -o /dev/null -w %{http_code} --data "{\"user\":\"ana\",\"password\":\"x\"}")" = 401 ] && ! grep -qi "^set-cookie" "$T/lg.h" && lg --data "{\"user\":\"ana\",\"password\":\"x\"}" | grep -q "Usuário ou senha incorretos"'
+check "login próprio: 2FA é pedido e depois aceito" 'lg --data "{\"user\":\"dois\",\"password\":\"x\"}" | grep -q "\"otp\":1" && lg --data "{\"user\":\"dois\",\"password\":\"x\",\"otp\":\"123456\"}" | grep -q "\"ok\":1" && grep -qi "^set-cookie: hl=bbbb" "$T/lg.h"'
+check "login próprio: sem X-Requested-With => 403 (e nada chega ao painel)" 'N=$(wc -l < "$T/dash.log"); [ "$(curl -s -o /dev/null -w %{http_code} -X POST --data "{}" http://127.0.0.1:$PORT/api/login)" = 403 ] && [ "$(wc -l < "$T/dash.log")" = "$N" ]'
+check "login próprio: logout encerra no painel (com o cookie) e apaga o daqui" 'curl -s -D "$T/lo.h" -o /dev/null -X POST -H "X-Requested-With: hosting" -H "Cookie: hl=$J" http://127.0.0.1:$PORT/api/logout && grep -qi "^set-cookie: hl=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" "$T/lo.h" && tail -1 "$T/dash.log" | grep -q "^/api/logout xhr=homelabos .*cookie=hl=$J"'
+check "admin_host: pelo túnel com esse Host o painel abre, e o login usa o IP do visitante e cookie Secure" '[ "$(curl -s -o /dev/null -w %{http_code} -H "Host: adm.example" -H "Cf-Connecting-Ip: 9.9.9.9" -H "Cookie: hl=$J" http://127.0.0.1:$PORT/api/overview)" = 200 ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Host: ADM.example" -H "Cf-Connecting-Ip: 9.9.9.9" http://127.0.0.1:$PORT/)" = 200 ] && lg -H "Host: adm.example" -H "Cf-Connecting-Ip: 9.9.9.9" --data "{\"user\":\"ana\",\"password\":\"senha-ana\"}" | grep -q "\"ok\":1" && grep -qi "^set-cookie: hl=a.*; Secure" "$T/lg.h" && tail -1 "$T/dash.log" | grep -q "xff=9.9.9.9 "'
+check "admin_host: outro Host pelo túnel, ou proxy sem Cf-Connecting-Ip, continua só no /hook" '[ "$(curl -s -o /dev/null -w %{http_code} -H "Host: outro.example" -H "Cf-Connecting-Ip: 9.9.9.9" -H "Cookie: hl=$J" http://127.0.0.1:$PORT/api/overview)" = 404 ] && [ "$(curl -s -o /dev/null -w %{http_code} -H "Host: adm.example" -H "X-Forwarded-For: 9.9.9.9" -H "Cookie: hl=$J" http://127.0.0.1:$PORT/api/overview)" = 404 ] && [ "$(curl -s -o /dev/null -w %{http_code} -X POST -H "Host: outro.example" -H "Cf-Connecting-Ip: 9.9.9.9" -H "X-Requested-With: hosting" --data "{}" http://127.0.0.1:$PORT/api/login)" = 404 ]'
+check "overview traz o panel_url (link Voltar ao painel)" 'api ana GET /api/overview | grep -q "\"panel_url\":\"https://painel.example\""'
 check "pedido com X-Forwarded-For (proxy reverso/internet) só alcança o /hook" '[ "$(curl -s -o /dev/null -w %{http_code} -H "X-Forwarded-For: 1.2.3.4" -H "Cookie: hl=$J" -H "X-Requested-With: hosting" http://127.0.0.1:$PORT/api/overview)" = 404 ]'
 check "cookie com nome parecido (xhl=) não autentica" '[ "$(curl -s -o /dev/null -w %{http_code} -H "Cookie: xhl=$J" http://127.0.0.1:$PORT/api/overview)" = 401 ]'
 check "overview informa admin/native do usuário" 'api ana GET /api/overview | grep -q "\"admin\":1,\"native\":1" && api beto GET /api/overview | grep -q "\"admin\":0,\"native\":1"'

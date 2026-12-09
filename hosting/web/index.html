@@ -48,8 +48,14 @@
   <div class="login-card">
     <div class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-layers"/></svg></div>
     <h1>Hospedagem</h1>
-    <p class="muted">Aqui o login é o mesmo do painel do servidor. Entre nele e volte para cá, que esta tela abre sozinha.</p>
-    <a class="btn primary block" id="gate-link" href="/">Abrir o painel</a>
+    <p class="muted">Entre com a mesma conta do painel do servidor.</p>
+    <form id="gate-form" class="gate-form" novalidate>
+      <label class="field"><span>Usuário</span><input id="gate-user" autocomplete="username" spellcheck="false" autocapitalize="none" required></label>
+      <label class="field"><span>Senha</span><input id="gate-pw" type="password" autocomplete="current-password" required></label>
+      <label class="field" id="gate-otpw" hidden><span>Código de dois fatores</span><input id="gate-otp" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>
+      <p class="gate-err" id="gate-err" role="alert"></p>
+      <button class="btn primary block" id="gate-btn" type="submit">Entrar</button>
+    </form>
   </div>
 </div>
 
@@ -70,8 +76,9 @@
     </nav>
     <div class="side-foot">
       <div class="host">
-        <a class="link small" id="back" href="/">← Voltar ao painel</a>
+        <a class="link small" id="back" href="/" hidden>← Voltar ao painel</a>
         <div class="side-user small" id="side-user"></div>
+        <button class="link small" id="logout" type="button">Sair</button>
       </div>
     </div>
   </aside>

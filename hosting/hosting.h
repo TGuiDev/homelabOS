@@ -53,6 +53,7 @@ struct Cfg {
     int port, sandbox, behind_proxy, health; // health: segundos que uma versão nova tem para responder antes da troca
     char web[PATH_MAX], data[PATH_MAX], dash[64], tunnel[48], git_base[128], cf_api[96];
     char bind[48], admin[32], native[128], cert_domain[128]; // admin: nome do administrador (token da API, domínio do cloudflared); native: quem mais pode rodar comandos no servidor
+    char admin_host[128], panel_url[160]; // admin_host: endereço do túnel em que o painel da Hospedagem abre (com login próprio); panel_url: link "Voltar ao painel"
 };
 extern struct Cfg cfg;
 
@@ -88,10 +89,12 @@ typedef struct { int used; char id[40], name[64], owner[16], token[33]; int pub;
 #define MAXBK 32
 
 typedef struct {
-    char method[8], path[512], query[2048], cookie[256], ip[48], xhr[24], sig[80], event[24], authz[160], range[64];
+    char method[8], path[512], query[2048], cookie[256], ip[48], xhr[24], sig[80], event[24], authz[160], range[64], host[128];
     int loop; // conexão veio do próprio servidor (cloudflared, proxy reverso): só então valem os cabeçalhos com o IP real
     int chunked;
     int public; // veio pela internet (túnel do Cloudflare ou outro proxy reverso): só /hook/
+    int cfip; // o cloudflared local informou o IP do visitante (Cf-Connecting-Ip numa conexão de 127.x)
+    int admin_tunnel; // veio pelo túnel no admin_host: vale como painel (cookie com Secure)
     long long clen;
     const char *extra; size_t extra_len;
 } Req;
@@ -202,6 +205,7 @@ void *poller(void *arg);
 int send_all(int fd, const char *p, size_t n);
 void au_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void reply(int c, int code, const char *ctype, const char *body, size_t n, const char *extra);
+void dash_login(int c, const Req *rq, int logout);
 void jerr(int c, int code, const char *msg);
 void jok(int c);
 int fget(const char *q, const char *key, char *out, size_t cap);

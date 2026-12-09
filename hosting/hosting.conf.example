@@ -19,5 +19,12 @@ sandbox=1
 # 1 se o painel fica atrás de um proxy reverso seu (Caddy, Tailscale Serve) que manda X-Forwarded-*: o cookie ganha Secure
 # e o IP do cliente (rate limit, log de auditoria) vem do X-Forwarded-For, só aceito de 127.0.0.1. Ver docs/HTTPS.md.
 #behind_proxy=0
+# Abrir o painel da Hospedagem por um endereço do Cloudflare Tunnel (ex.: host.exemplo.com, com uma regra no cloudflared
+# apontando para esta porta). Só pedidos do cloudflared deste servidor (127.x com Cf-Connecting-Ip) com exatamente esse Host;
+# o resto do túnel continua só no /hook/. O login é o da própria tela (mesmas contas do painel) e o cookie ganha Secure.
+# Recomendado: Cloudflare Access na frente desse endereço.
+#admin_host=
+# Endereço do painel do homelabOS para o link "Voltar ao painel" (vazio = o link some)
+#panel_url=https://painel.exemplo.com
 # Deploy sem downtime: quanto tempo (s) esperar a versão nova responder HTTP antes de trocar o tráfego para ela
 #health_timeout=60

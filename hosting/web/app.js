@@ -66,9 +66,32 @@ async function act(url, data, okMsg) {
 }
 
 function showGate() {
+  if (!$("#gate").hidden) return;
   $("#app").hidden = true; $("#gate").hidden = false;
-  $("#gate-link").href = `${location.protocol}//${location.hostname}/`;
+  $("#gate-err").textContent = ""; $("#gate-otpw").hidden = true; $("#gate-otp").value = "";
+  ($("#gate-user").value ? $("#gate-pw") : $("#gate-user")).focus();
 }
+// login próprio: o servidor repassa ao painel (mesmas contas e 2FA) e grava o cookie neste endereço
+$("#gate-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const err = $("#gate-err"), btn = $("#gate-btn");
+  const user = $("#gate-user").value.trim().toLowerCase(), password = $("#gate-pw").value, otp = $("#gate-otp").value.replace(/\s/g, "");
+  if (!user || !password) { err.textContent = "Preencha usuário e senha."; return; }
+  err.textContent = ""; btn.disabled = true;
+  try {
+    const r = await fetch("/api/login", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "hosting", "Content-Type": "application/json" }, body: JSON.stringify({ user, password, otp }) });
+    const j = await r.json().catch(() => ({}));
+    if (r.ok) { $("#gate-pw").value = $("#gate-otp").value = ""; $("#gate").hidden = true; refresh(); return; }
+    if (j.otp && $("#gate-otpw").hidden) { $("#gate-otpw").hidden = false; err.textContent = ""; $("#gate-otp").focus(); return; }
+    err.textContent = j.error || "Não foi possível entrar.";
+    (j.otp ? $("#gate-otp") : $("#gate-pw")).select();
+  } catch { err.textContent = "Não foi possível falar com o servidor."; }
+  finally { btn.disabled = false; }
+});
+$("#logout").addEventListener("click", async () => {
+  try { await fetch("/api/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "hosting" } }); } catch {}
+  location.reload();
+});
 
 /* ---------- diálogos ---------- */
 function confirmDlg(o) {
@@ -808,6 +831,7 @@ $("#f-apps").addEventListener("click", (e) => { const b = e.target.closest("butt
 
 function render() {
   $("#side-user").textContent = D.me;
+  if (D.panel_url && /^https?:\/\//.test(D.panel_url)) { $("#back").href = D.panel_url; $("#back").hidden = false; }
   const t = $("#tun"), using = D.apps.some((a) => a.host) || D.hook_host;
   $(".dot", t).classList.toggle("on", D.tunnel.up);
   $("#tun-t").textContent = D.tunnel.up ? "Túnel ativo" : using ? "Túnel parado" : "Sem endereços públicos";

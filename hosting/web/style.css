@@ -158,6 +158,10 @@ dialog[open]::backdrop { opacity: 1; }
 /* ---------- hospedagem: o que é específico daqui ---------- */
 .mark svg { stroke-width: 1.8; stroke-linejoin: round; }
 .login-card .btn { text-decoration: none; }
+.gate-form { display: grid; gap: 12px; }
+.gate-err { min-height: 18px; color: var(--t1); font-size: 13px; }
+.gate-err:empty { min-height: 0; }
+#logout { display: block; margin-top: 6px; padding: 0; border: 0; background: none; cursor: pointer; font: inherit; }
 .btn.sm { height: 30px; padding: 0 11px; font-size: 13px; border-radius: 8px; gap: 6px; }
 .btn[disabled] { opacity: .45; pointer-events: none; }
 .seg.block { display: flex; }

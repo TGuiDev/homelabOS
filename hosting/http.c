@@ -146,6 +146,53 @@ static int dash_me(int port, const char *tok, char *user, size_t cap, int *adm) 
     *adm = !strcmp(role, "admin");
     return ok;
 }
+/* Login pela própria Hospedagem, para quando ela abre num endereço sem o cookie do painel (admin_host, ou outra porta/host):
+   repassa usuário, senha e 2FA ao /api/login do homelabOS (a primeira porta de dash_ports) e grava o mesmo token "hl"
+   neste endereço. As contas, o bloqueio por tentativas e o log de logins continuam sendo os do painel (que recebe o IP
+   do visitante em X-Forwarded-For e o usa com trust_proxy=1). logout: encerra a sessão no painel e apaga o cookie daqui. */
+void dash_login(int c, const Req *rq, int logout) {
+    char *body = NULL;
+    if (!logout && !(body = read_body(c, rq, 1024))) { jerr(c, 400, "pedido inválido"); return; }
+    size_t bl = body ? strlen(body) : 0;
+    if (body && memchr(body, '\r', bl)) { free(body); jerr(c, 400, "pedido inválido"); return; }
+    char tok[33] = "", ck[48] = "";
+    if (hl_tok(rq->cookie, tok)) snprintf(ck, sizeof ck, "Cookie: hl=%s\r\n", tok);
+    const char *sec = rq->admin_tunnel ? "; Secure" : "";
+    int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct timeval tv = {6, 0}; // o painel espera 1 s antes de responder a uma senha errada
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv); setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(atoi(cfg.dash)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    char req[1600], buf[4096]; size_t n = 0;
+    int l = snprintf(req, sizeof req, "POST /api/%s HTTP/1.1\r\nHost: localhost\r\nX-Requested-With: homelabos\r\nX-Forwarded-For: %s\r\n%sContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     logout ? "logout" : "login", rq->ip, ck, bl, body ? body : "");
+    free(body);
+    if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a) || l >= (int)sizeof req || send_all(s, req, l)) {
+        if (s >= 0) close(s);
+        if (logout) { char h[128]; snprintf(h, sizeof h, "Set-Cookie: hl=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0%s\r\n", sec); reply(c, 200, "application/json", "{\"ok\":1}", 8, h); }
+        else jerr(c, 502, "O painel do servidor não respondeu. Tente de novo em instantes.");
+        return;
+    }
+    ssize_t r;
+    while (n < sizeof buf - 1 && (r = recv(s, buf + n, sizeof buf - 1 - n, 0)) > 0) n += r;
+    close(s);
+    buf[n] = 0;
+    int code = 0; sscanf(buf, "HTTP/%*s %d", &code);
+    char *he = strstr(buf, "\r\n\r\n"), *jb = he ? he + 4 : NULL;
+    if (he) *he = 0;
+    char nt[33] = "";
+    const char *sc = strstr(buf, "\r\nSet-Cookie: hl=");
+    if (sc && strspn(sc + 17, "0123456789abcdef") == 32) { memcpy(nt, sc + 17, 32); nt[32] = 0; }
+    char h[160];
+    if (logout) {
+        snprintf(h, sizeof h, "Set-Cookie: hl=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0%s\r\n", sec);
+        reply(c, 200, "application/json", "{\"ok\":1}", 8, h);
+    } else if (code == 200 && nt[0]) {
+        snprintf(h, sizeof h, "Set-Cookie: hl=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800%s\r\n", nt, sec);
+        reply(c, 200, "application/json", "{\"ok\":1}", 8, h);
+    } else if (code >= 400 && code < 500 && jb && *jb == '{') {
+        reply(c, code, "application/json", jb, strlen(jb), NULL); // a mensagem do painel ("Usuário ou senha incorretos.", pedido do 2FA, espera)
+    } else jerr(c, 502, "O painel do servidor deu uma resposta inesperada.");
+}
 /* token de API (para o MCP/automação): data/api_token, 0600. Header "Authorization: Bearer <token>" vale como o administrador (admin= no conf).
    Só chega aqui por /api/ na porta do painel (pelo túnel público só entra /hook/). */
 static char api_tok[65];
@@ -224,10 +271,10 @@ int parse_head(char *buf, char *he, size_t len, Req *rq) {
         l += 2;
         const char *v;
 #define HDR(name, dst) if (!strncasecmp(l, name ":", sizeof name)) { v = l + sizeof name; while (*v == ' ') v++; snprintf(dst, sizeof dst, "%.*s", (int)strcspn(v, "\r\n"), v); }
-        HDR("cookie", rq->cookie) else HDR("x-requested-with", rq->xhr) else HDR("x-hub-signature-256", rq->sig) else HDR("x-github-event", rq->event) else HDR("authorization", rq->authz) else HDR("range", rq->range)
+        HDR("cookie", rq->cookie) else HDR("x-requested-with", rq->xhr) else HDR("x-hub-signature-256", rq->sig) else HDR("x-github-event", rq->event) else HDR("authorization", rq->authz) else HDR("range", rq->range) else HDR("host", rq->host)
         else if (!strncasecmp(l, "cf-connecting-ip:", 17) || !strncasecmp(l, "cf-ray:", 7)) {
             rq->public = 1;
-            if (rq->loop && !strncasecmp(l, "cf-connecting-ip:", 17)) { const char *v = l + 17 + strspn(l + 17, " "); size_t n = strspn(v, "0123456789abcdefABCDEF:."); if (n && n < sizeof rq->ip) snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v); }
+            if (rq->loop && !strncasecmp(l, "cf-connecting-ip:", 17)) { const char *v = l + 17 + strspn(l + 17, " "); size_t n = strspn(v, "0123456789abcdefABCDEF:."); if (n && n < sizeof rq->ip) { snprintf(rq->ip, sizeof rq->ip, "%.*s", (int)n, v); rq->cfip = 1; } }
         }
         else if (cfg.behind_proxy && rq->loop && !strncasecmp(l, "x-forwarded-for:", 16)) { // atrás do proxy reverso local: o último endereço é o que ele viu
             size_t ll = strcspn(l, "\r\n"); const char *e = l + ll, *v = memrchr(l + 16, ',', ll - 16);
@@ -240,6 +287,9 @@ int parse_head(char *buf, char *he, size_t len, Req *rq) {
         else if (!strncasecmp(l, "transfer-encoding:", 18)) rq->chunked = 1; // corpo em pedaços não é suportado: nunca tratar como corpo vazio
     }
     if (rq->chunked) rq->clen = -1;
+    /* admin_host: o cloudflared deste servidor (conexão de 127.x com Cf-Connecting-Ip) pedindo exatamente esse endereço
+       abre o painel, com o login próprio (dash_login). Qualquer outro pedido pela internet continua só no /hook/. */
+    if (rq->public && rq->loop && rq->cfip && cfg.admin_host[0] && !strcasecmp(rq->host, cfg.admin_host)) { rq->public = 0; rq->admin_tunnel = 1; }
     return 0;
 }
 

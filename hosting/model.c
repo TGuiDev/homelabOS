@@ -17,6 +17,7 @@ void cfg_load(const char *file) {
         S("web", cfg.web); S("data", cfg.data); S("dash_ports", cfg.dash); S("tunnel", cfg.tunnel);
         S("git_base", cfg.git_base); S("cf_api", cfg.cf_api);
         S("bind", cfg.bind); S("admin", cfg.admin); S("native_users", cfg.native); S("cert_domain", cfg.cert_domain);
+        S("admin_host", cfg.admin_host); S("panel_url", cfg.panel_url);
         if (!strcmp(l, "port")) cfg.port = atoi(v);
         if (!strcmp(l, "sandbox")) cfg.sandbox = atoi(v);
         if (!strcmp(l, "behind_proxy")) cfg.behind_proxy = atoi(v);

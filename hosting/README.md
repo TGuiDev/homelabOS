@@ -17,6 +17,9 @@ visitante ──▶ cloudflared (túnel "hosting") ──▶ proxy contador :<po
 
 ## Login, papéis e quem pode rodar comandos
 - **Login**: o do homelabOS. A Hospedagem pergunta às portas de `dash_ports` quem é o dono do cookie `hl` e qual o papel (`admin` ou `gestor`). Não há contas próprias.
+  Quando o cookie do painel não chega (outro endereço, como o `admin_host`), a tela de login da Hospedagem repassa usuário, senha e 2FA ao `/api/login` do homelabOS
+  (a primeira porta de `dash_ports`, com o IP do visitante em `X-Forwarded-For`) e grava o mesmo token neste endereço. O bloqueio por tentativas e o log de logins
+  continuam sendo os do painel; para ele ver o IP real, use `trust_proxy=1` no homelab.conf. "Sair" encerra a sessão no painel também.
 - **Token de API** (`data/api_token`, 0600): `Authorization: Bearer <token>` age como o administrador (`admin=` do `hosting.conf`, igual ao `admin=` do `homelab.conf`). Só vale na porta do painel; pelo túnel público só entra `/hook/`.
 - **HTTPS**: com `behind_proxy=1` atrás de Caddy ou Tailscale Serve o cookie ganha `Secure` e o IP do cliente vem do proxy. Veja [`../docs/HTTPS.md`](../docs/HTTPS.md) e `deploy/https.sh`. O segundo fator (TOTP) é o do login do homelabOS.
 - **Privado x compartilhado**: cada app, banco e domínio é "só meu" ou "de todos". Um app compartilhado só liga banco e domínio compartilhados.
@@ -75,6 +78,9 @@ exposição religa o app na hora. Domínio e porta funcionam juntos.
 ## GitHub
 - Repositório: `dono/repo` ou a URL. Privado: cole um token fine-grained (*Contents: read*; para criar o webhook por aqui, também *Webhooks: read and write*). O token vai por cabeçalho, nunca na URL, e fica só em `data/apps/<id>/app.conf` (0600).
 - **Webhook instantâneo**: aba Domínios → "Endereço de webhooks". Só `POST /hook/<id>` com assinatura HMAC-SHA256 passa por esse endereço; o resto do painel não fica exposto (qualquer pedido com `Cf-Connecting-Ip`, `X-Forwarded-For` etc. só alcança `/hook/`; se o painel ficar atrás de um proxy seu, use `behind_proxy=1`).
+- **Painel pelo túnel (opcional)**: `admin_host=host.exemplo.com` abre o painel da Hospedagem nesse endereço, com uma regra no `cloudflared` para a porta do painel.
+  Vale só para pedidos do `cloudflared` deste servidor (conexão de 127.x com `Cf-Connecting-Ip`) com exatamente esse `Host`; qualquer outro pedido pelo túnel continua só no `/hook/`.
+  O painel roda comandos no servidor: ponha o Cloudflare Access na frente desse endereço.
 - Sem webhook, o servidor confere `git ls-remote` a cada 2 min.
 
 ## Bancos
@@ -135,7 +141,7 @@ A seção **Arquivos** guarda arquivos de qualquer tipo em buckets (`data/bucket
 - API: `GET /api/bucket/list|file`, `POST /api/bucket/create|update|delete|upload|rm|mv|mkdir` (o token de bucket só vale em `list`, `file`, `upload`, `rm`, `mv`, `mkdir`).
 
 ## Configuração (`hosting.conf`)
-Veja [`hosting.conf.example`](hosting.conf.example): `port`, `bind` (padrão `127.0.0.1`), `web`, `data`, `dash_ports`, `admin`, `native_users`, `cert_domain`, `tunnel`, `sandbox`, `behind_proxy`, `health_timeout`.
+Veja [`hosting.conf.example`](hosting.conf.example): `port`, `bind` (padrão `127.0.0.1`), `web`, `data`, `dash_ports`, `admin`, `native_users`, `cert_domain`, `tunnel`, `sandbox`, `behind_proxy`, `admin_host`, `panel_url`, `health_timeout`.
 
 ## Pastas (dentro de `data/`, 0700)
 ```

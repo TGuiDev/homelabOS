@@ -52,6 +52,7 @@ static void overview(int c, const char *me) {
     int adm = is_admin(me), nat = native_ok(me);
     pthread_mutex_lock(&gmx);
     sb_add(&b, "{\"me\":", 6); sb_str(&b, me); sb_f(&b, ",\"admin\":%d,\"native\":%d", adm, nat);
+    sb_add(&b, ",\"panel_url\":", 13); sb_str(&b, cfg.panel_url);
     sb_f(&b, ",\"tools\":{\"git\":%d,\"podman\":%d,\"cloudflared\":%d,\"psql\":%d,\"mysql\":%d,\"pg_up\":%d,\"my_up\":%d},\"tunnel\":{\"id\":", tools.git, tools.podman, tools.cloudflared, tools.psql, tools.mysql, tools.pg_up, tools.my_up);
     sb_str(&b, tunnel_id); sb_f(&b, ",\"up\":%d},\"hook_host\":", tunnel_up); sb_str(&b, hook_host);
     sb_add(&b, ",\"apps\":[", 9);
@@ -632,6 +633,10 @@ void route(int c, Req *rq) {
         return;
     }
     if (post && !strncmp(p, "/hook/", 6)) { api_hook(c, rq); return; }
+    if (post && (!strcmp(p, "/api/login") || !strcmp(p, "/api/logout"))) { // login próprio (ver dash_login), antes da checagem de sessão
+        if (strcmp(rq->xhr, "hosting")) { jerr(c, 403, "origem não permitida"); return; }
+        dash_login(c, rq, !strcmp(p, "/api/logout")); return;
+    }
     if (!post && !strncmp(p, "/b/", 3)) { bk_public(c, rq); return; }
     if (strncmp(p, "/api/", 5)) { serve_static(c, rq); return; }
     scope_bk[0] = 0;
